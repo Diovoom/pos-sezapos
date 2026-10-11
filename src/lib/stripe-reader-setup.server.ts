@@ -61,7 +61,7 @@ export async function loadReaderSetup(caller: StripeTerminalCaller): Promise<Rea
   try {
     account = await stripe.accounts.retrieve(state.accountId, {}, { timeout: 8000, maxNetworkRetries: 0 });
   } catch { return result("retry"); }
-  if (account.deleted || account.id !== state.accountId || account.livemode !== (state.environment === "live")) return result("retry");
+  if (account.deleted || account.id !== state.accountId || (typeof account.livemode === "boolean" && account.livemode !== (state.environment === "live"))) return result("retry");
   const next = accountSetupStep(account);
   if (next) return result(next);
   let locationId: string | null;

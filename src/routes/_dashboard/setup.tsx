@@ -36,7 +36,6 @@ import {
   ChevronRight,
   SkipForward,
   Check,
-  PartyPopper,
   Rocket,
   Store as StoreIcon,
   User,
@@ -49,7 +48,6 @@ import {
   ShoppingCart,
   ClipboardCheck,
   LogOut,
-  ExternalLink,
   Upload,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
@@ -57,6 +55,7 @@ import { useCountryList } from "@/hooks/useLocale";
 import { LEGAL_CONFIG } from "@/lib/legal/config";
 import { isDisposableEmail } from "@/lib/security/disposable-email";
 import { userFacingError } from "@/lib/errors/user-facing";
+import { uploadStoreLogo, storeLogoFilename } from "@/lib/branding/store-logo";
 
 function CountrySelect({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const { data: countries = [] } = useCountryList();
@@ -101,7 +100,6 @@ const STEPS = [
   { id: 8, label: "Payments", icon: CreditCard },
   { id: 9, label: "POS Preview", icon: ShoppingCart },
   { id: 10, label: "Review", icon: ClipboardCheck },
-  { id: 11, label: "Finish", icon: PartyPopper },
 ];
 
 function SetupWizardPage() {
@@ -127,7 +125,6 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
     [saving, setSaving] = useState(false),
     [finishing, setFinishing] = useState(false);
   const [error, setError] = useState(""),
-    [saveStatus, setSaveStatus] = useState("Loading…"),
     [conflict, setConflict] = useState(false);
   const revision = useRef<string | null>(null),
     savedContent = useRef("");
@@ -155,7 +152,7 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
         JSON.stringify({ state: next, revision: revision.current, dirty }),
       );
     } catch {
-      setSaveStatus("Device storage unavailable. Use Save draft before leaving.");
+      // Background server saving still works when browser storage is unavailable.
     }
   };
   useEffect(() => {
@@ -174,17 +171,20 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
           initial = local;
           setConflict(true);
           setError(
-            "Your saved setup changed in another tab. Review this device’s draft, then choose which version to keep.",
+            "Your setup changed in another tab. Choose which version you want to keep.",
           );
         }
       }
     } catch {
       /* malformed/old browser draft cannot replace server data */
     }
+    initial = { ...initial, step: Math.min(initial.step, 10) };
     setState(initial);
     latest.current = initial;
     setLoaded(true);
-    setSaveStatus("Draft loaded");
+    if (result.completed) {
+      void navigate({ to: "/dashboard", replace: true });
+    }
   }, [remote.data, loaded, draftKey]);
   const flush = async () => {
     if (conflict) throw new Error("SETUP_CONFLICT");
@@ -205,11 +205,11 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
       revision.current = result.revision;
       savedContent.current = contentKey(snapshot);
       if (result.completed) {
-        setState((s) => ({ ...s, step: 11 }));
+        void navigate({ to: "/dashboard", replace: true });
         return;
       }
       keepLocal(latest.current, contentKey(latest.current) !== savedContent.current);
-      setSaveStatus("Draft saved");
+
       setError("");
     })();
     pending.current = request;
@@ -221,17 +221,17 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
     }
   };
   useEffect(() => {
-    if (!loaded || state.step === 11) return;
+    if (!loaded || state.step === 11 || remote.data?.completed) return;
     const dirty = contentKey(state) !== savedContent.current;
     keepLocal(state, dirty);
     if (!dirty || finishing || conflict) return;
-    setSaveStatus("Draft kept on this device");
+
     // Navigation changes only the local step. Only edited content is saved.
     const timer = setTimeout(() => {
       void flush().catch((e) => {
         if (!disposed.current) {
           setError(setupError(e));
-          setSaveStatus("Not saved online");
+
         }
       });
     }, 1800);
@@ -291,15 +291,16 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
     try {
       await flush();
       if (disposed.current) return;
-      await finishSetup({ data: { ...scope, revision: revision.current, state: latest.current } });
+      const result = await finishSetup({ data: { ...scope, revision: revision.current, state: latest.current } });
+      if (!result.completed) throw new Error("Setup could not be completed. Please try again.");
       if (disposed.current) return;
       try {
         localStorage.removeItem(draftKey);
       } catch {
         /* Completed server state wins on return. */
       }
-      setState((s) => ({ ...s, step: 11 }));
       await qc.invalidateQueries({ queryKey: ["me"] });
+      void navigate({ to: "/dashboard", replace: true });
     } catch (e) {
       if (!disposed.current) setError(setupError(e));
     } finally {
@@ -320,19 +321,10 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
     uploads.current++;
     setUploading(true);
     try {
-      const path = `${store.id}/${field}-${Date.now()}-${file.name.replace(/[^\w.-]/g, "_")}`;
-      const { error } = await supabase.storage
-        .from("product-images")
-        .upload(path, file, { upsert: true });
-      if (error) throw error;
-      const { data, error: urlError } = await supabase.storage
-        .from("product-images")
-        .createSignedUrl(path, 60 * 60 * 24 * 365);
-      if (urlError || !data?.signedUrl) throw urlError ?? new Error("Upload failed");
+      const uploaded = await uploadStoreLogo(store.id, field, file);
       if (disposed.current) return;
-      const url = data.signedUrl;
-      if (field === "logo_url") patchStore({ logo_url: url });
-      else patchReceipt({ logo_url: url });
+      if (field === "logo_url") patchStore({ logo_url: uploaded.url });
+      else patchReceipt({ logo_url: uploaded.url });
       toast.success("Logo uploaded");
     } catch (e) {
       toast.error(userFacingError(e, "Upload failed"));
@@ -349,6 +341,7 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
         <Button onClick={() => remote.refetch()}>Try again</Button>
       </div>
     );
+  if (remote.data?.completed || state.step >= STEPS.length) return null;
   if (!loaded) {
     return (
       <div className="p-10 grid place-items-center">
@@ -369,24 +362,9 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
               <h1 className="text-xl font-semibold">{STEPS[state.step].label}</h1>
             </div>
           </div>
-          <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            {uploading ? (
-              "Uploading logo…"
-            ) : saving ? (
-              <>
-                <Loader2 className="size-3 animate-spin" /> Saving…
-              </>
-            ) : (
-              <>{saveStatus}</>
-            )}
-          </div>
+          {uploading && <span className="text-xs text-muted-foreground">Uploading logo…</span>}
         </div>
 
-        {state.step < 11 && (
-          <p className="text-sm text-muted-foreground">
-            Changes stay in your draft until you finish. Back and Continue do not create records.
-          </p>
-        )}
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
@@ -411,28 +389,10 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
                 setError("");
               }}
             >
-              Keep this device’s draft
+              Keep changes on this device
             </Button>
           </div>
         )}
-        {state.step < 11 && (
-          <div className="flex flex-wrap gap-3">
-            <Button
-              variant="outline"
-              size="sm"
-              disabled={saving || finishing || conflict}
-              onClick={() => {
-                void flush().catch((e) => setError(setupError(e)));
-              }}
-            >
-              Save draft
-            </Button>
-            <Link to="/help" className="self-center text-sm underline">
-              Open Support
-            </Link>
-          </div>
-        )}
-
         {state.step < 11 && (
           <div className="hidden md:flex items-center gap-1 overflow-x-auto text-xs">
             {STEPS.filter((s) => s.id < 11).map((s) => (
@@ -507,12 +467,6 @@ function ScopedSetup({ actorId, storeId }: { actorId: string; storeId: string })
               />
             )}
             {state.step === 10 && <StepReview state={state} goTo={goTo} />}
-            {state.step === 11 && (
-              <StepFinish
-                onDone={() => navigate({ to: "/dashboard" })}
-                onSettings={() => navigate({ to: "/settings" })}
-              />
-            )}
           </fieldset>
         </section>
 
@@ -555,7 +509,7 @@ function StepWelcome({ onStart, onExit }: { onStart: () => void; onExit: () => v
         <p className="text-muted-foreground max-w-xl mx-auto">
           Let's get your business up and running. This wizard walks you through everything you need
           - owner account, store details, taxes, receipts, employees, products, hardware, and
-          payments. You can save a draft and return later.
+          payments. Your progress is saved automatically if you leave and return.
         </p>
       </div>
       <div className="flex items-center justify-center gap-2">
@@ -674,6 +628,7 @@ function StepStore({
           <span className="inline-flex items-center gap-2 h-9 px-4 rounded-md border bg-background text-sm hover:bg-accent">
             <Upload className="size-4" /> Upload logo
           </span>
+          {s.logo_url && <span className="block max-w-48 truncate pt-1 text-xs text-muted-foreground">{storeLogoFilename(s.logo_url)}</span>}
         </label>
       </div>
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -839,6 +794,7 @@ function StepReceipt({
           />
           <Upload className="size-4" /> Upload receipt logo
         </label>
+        {r.logo_url && <div className="flex items-center gap-2"><img alt="Receipt logo preview" src={r.logo_url} className="h-12 w-12 object-contain" /><span className="max-w-40 truncate text-xs text-muted-foreground">{storeLogoFilename(r.logo_url)}</span></div>}
         <Field label="Header message">
           <Textarea
             rows={2}
@@ -1371,36 +1327,6 @@ function StepReview({ state, goTo }: { state: WizardState; goTo: (n: number) => 
           <ChevronRight className="size-4 text-muted-foreground" />
         </button>
       ))}
-    </div>
-  );
-}
-
-function StepFinish({ onDone, onSettings }: { onDone: () => void; onSettings: () => void }) {
-  return (
-    <div className="text-center py-10 space-y-6">
-      <div>
-        <h2 className="text-xl font-semibold">Store setup complete</h2>
-        <p className="text-muted-foreground mt-2">
-          Your store setup is saved. Pair an Android register to finish physical hardware setup and
-          start selling.
-        </p>
-      </div>
-      <div className="flex items-center justify-center gap-2 flex-wrap">
-        <Button size="lg" asChild>
-          <Link to="/devices">Pair an Android register</Link>
-        </Button>
-        <Button size="lg" onClick={onDone}>
-          Go to Dashboard
-        </Button>
-        <Button size="lg" variant="outline" onClick={onSettings}>
-          Open Settings
-        </Button>
-        <Button size="lg" variant="ghost" asChild>
-          <a href="https://sezapos.com/support" target="_blank" rel="noreferrer">
-            <ExternalLink className="size-4" /> User Guide
-          </a>
-        </Button>
-      </div>
     </div>
   );
 }

@@ -41,7 +41,9 @@ function ScopedReaderPanel({ canEdit, scope, paired, storeId }: { canEdit: boole
   const setupStep = setup.isError ? "retry" : setup.data?.step;
   const instruction = setupStep ? READER_SETUP[setupStep] : null;
   const ownerUrl = setupStep ? readerSetupUrl(setupStep, storeId) : null;
-  const setupBlocked = Boolean(setupStep && setupStep !== "reader");
+  // A temporary setup-status error cannot lock out manual connection.
+  // Server and native connection still enforce real merchant readiness.
+  const setupBlocked = Boolean(setupStep && !["reader", "retry", "location"].includes(setupStep));
   useEffect(() => {
     let disposed = false;
     const resume = async () => {
@@ -93,9 +95,14 @@ function ScopedReaderPanel({ canEdit, scope, paired, storeId }: { canEdit: boole
         return "Card reader forgotten.";
       }
       if (!terminal) {
-        const checked = await getStripeReaderSetup();
-        qc.setQueryData(["stripe-reader-setup", scope], checked);
-        if (checked.step !== "reader") return READER_SETUP[checked.step].message;
+        try {
+          const checked = await getStripeReaderSetup();
+          qc.setQueryData(["stripe-reader-setup", scope], checked);
+          if (!["reader", "retry", "location"].includes(checked.step)) return READER_SETUP[checked.step].message;
+        } catch {
+          // On a transient setup-status failure, connectReader makes a fresh,
+          // independently authenticated merchant + location check.
+        }
       }
       const transport = action === "usb" || action === "bluetooth" ? action : method;
       // Explicit transport changes/reconnect release the current native reader.
@@ -121,7 +128,7 @@ function ScopedReaderPanel({ canEdit, scope, paired, storeId }: { canEdit: boole
   const contextMessage = context.isError ? safeReaderMessage(context.error) : null;
   const connected = ready.data === true;
   const configured = Boolean(terminal?.serial);
-  const waiting = !connected && !configured && canEdit && paired && !setupStep;
+  const waiting = !connected && !configured && canEdit && paired && setup.isFetching && !setup.data;
 
   return (
     <section className="max-w-2xl space-y-4" aria-label="Card reader">
@@ -134,6 +141,8 @@ function ScopedReaderPanel({ canEdit, scope, paired, storeId }: { canEdit: boole
             <p className="text-sm">{instruction.message}</p>
             {setupBlocked && (ownerUrl ? <Button asChild><a href={ownerUrl} target="_blank" rel="noreferrer">{instruction.action}</a></Button> :
               <Button variant="outline" disabled={setup.isFetching} onClick={() => { setStatus(""); void setup.refetch(); }}>{instruction.action}</Button>)}
+            {!setupBlocked && (setupStep === "retry" || setupStep === "location") &&
+              <Button variant="outline" disabled={setup.isFetching} onClick={() => { setStatus(""); void setup.refetch(); }}>Try again</Button>}
           </> : configured ? <p className="text-sm text-muted-foreground">SEZA reconnects this reader automatically. Keep it powered and connected.</p> : null}
           {!setupBlocked && <p className="text-sm text-muted-foreground">Use a USB data and charging cable. Bluetooth is also available.</p>}
           {!setupBlocked && !status && contextMessage && <p role="status" className="text-sm">{contextMessage}</p>}
@@ -143,8 +152,8 @@ function ScopedReaderPanel({ canEdit, scope, paired, storeId }: { canEdit: boole
       {connected && status && <p role="status" className="text-sm">{status}</p>}
       <div className="flex flex-wrap gap-2">
         {!connected && <>
-          <Button disabled={disabled || waiting || setupBlocked} onClick={() => run("usb")}><Unplug className="mr-2 size-4" /> Connect with USB</Button>
-          <Button variant="outline" disabled={disabled || waiting || setupBlocked || connectivity.data?.bluetoothSupported === false} onClick={() => run("bluetooth")}><Wifi className="mr-2 size-4" /> Connect with Bluetooth</Button>
+          <Button disabled={disabled || setupBlocked} onClick={() => run("usb")}><Unplug className="mr-2 size-4" /> Connect with USB</Button>
+          <Button variant="outline" disabled={disabled || setupBlocked || connectivity.data?.bluetoothSupported === false} onClick={() => run("bluetooth")}><Wifi className="mr-2 size-4" /> Connect with Bluetooth</Button>
         </>}
         {(configured || connected) && <>
           <Button variant="outline" disabled={disabled} onClick={() => run("test")}>Test reader</Button>

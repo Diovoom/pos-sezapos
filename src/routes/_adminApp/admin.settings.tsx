@@ -29,6 +29,7 @@ import {
   Save,
 } from "lucide-react";
 import { toast } from "sonner";
+import { PlatformSmsSettingsPanel } from "@/components/admin/PlatformSmsSettingsPanel";
 
 export const Route = createFileRoute("/_adminApp/admin/settings")({
   head: () => ({
@@ -211,6 +212,8 @@ function SettingsPage() {
         </p>
       </div>
 
+      {data.is_founder && <PlatformSmsSettingsPanel />}
+
       <div className="grid gap-4 xl:grid-cols-2">
         <Card>
           <CardHeader>
@@ -310,9 +313,7 @@ function SettingsPage() {
           <div className="space-y-3">
             <Field label="New Admin password">
               <Input
-                name="new-password"
                 type="password"
-                autoComplete="new-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="At least 10 characters"

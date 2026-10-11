@@ -64,7 +64,7 @@ import { logAudit } from "@/lib/audit-log";
 import { getActiveProvider } from "@/lib/pos/payment-terminal";
 import { PaymentTerminalsPanel } from "@/components/settings/PaymentTerminalsPanel";
 import { RecoverCardProcessingCostsPanel } from "@/components/settings/RecoverCardProcessingCostsPanel";
-import { SmsSettingsPanel } from "@/components/settings/SmsSettingsPanel";
+import { storeLogoFilename } from "@/lib/branding/store-logo";
 import { BusinessBrandingPanel } from "@/components/settings/BusinessBrandingPanel";
 import { useServerFn } from "@tanstack/react-start";
 import { setMyPin } from "@/lib/employees.functions";
@@ -789,7 +789,7 @@ function EmailSetupPanel() {
 }
 
 function SmsSetupPanel() {
-  return <SmsSettingsPanel />;
+  return <p className="text-sm text-muted-foreground">SEZA manages SMS delivery. Your cashiers can send SMS receipts when your plan includes them.</p>;
 }
 
 function TaxSetupPanel() {
@@ -922,7 +922,6 @@ function GeneralPanel({ canEdit }: { canEdit: boolean }) {
       language: s.language ?? "en",
       time_zone: s.time_zone ?? "America/New_York",
       date_format: s.date_format ?? "MM/DD/YYYY",
-      logo_url: s.logo_url ?? "",
     });
   }, [store]);
 
@@ -954,7 +953,6 @@ function GeneralPanel({ canEdit }: { canEdit: boolean }) {
         language: form.language,
         time_zone: form.time_zone,
         date_format: form.date_format,
-        logo_url: form.logo_url || null,
       };
 
       const { data: updated, error } = await (supabase.from as any)("stores")
@@ -1038,16 +1036,21 @@ function GeneralPanel({ canEdit }: { canEdit: boolean }) {
           {field("language", "Language")}
           {field("time_zone", "Time zone")}
           {field("date_format", "Date format")}
-          {field("logo_url", "Store logo URL", { cols: 2, inputMode: "url" })}
+          <div className="col-span-2 flex items-center gap-3 border-t pt-3">
+            {store?.logo_url && <img src={store.logo_url} alt="Store logo" className="size-14 rounded border object-contain" />}
+            <div className="min-w-0 space-y-1">
+              <p className="text-sm font-medium">Store logo</p>
+              <p className="max-w-56 truncate text-xs text-muted-foreground">{storeLogoFilename(store?.logo_url) || "No logo uploaded"}</p>
+              <Link className="text-sm underline" to="/settings" search={{ section: "branding" }}>Change logo</Link>
+            </div>
+          </div>
         </div>
         <div className="flex items-center gap-2 pt-2 border-t">
           <Button onClick={() => save.mutate()} disabled={!canEdit || save.isPending}>
             {save.isPending && <Loader2 className="size-4 animate-spin mr-2" />}
             Save general settings
           </Button>
-          <Button variant="outline" asChild disabled={!canEdit}>
-            <a href="/setup">Run Setup Wizard Again</a>
-          </Button>
+
         </div>
         <p className="text-xs text-muted-foreground">
           Changes are pushed to active Android registers automatically. You should not need to close or reopen the POS.
@@ -1197,7 +1200,7 @@ function UnifiedReceiptPanel() {
             <CardDescription>Text a receipt link to the customer's phone.</CardDescription>
           </CardHeader>
           <CardContent>
-            <SmsSettingsPanel />
+            <p className="text-sm text-muted-foreground">SMS delivery is managed by SEZA. When enabled for your plan, employees can send receipts from the POS.</p>
           </CardContent>
         </Card>
       </PlanFeatureGate>

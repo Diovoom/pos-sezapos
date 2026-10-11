@@ -1,5 +1,4 @@
 import { useRef, useState, useEffect } from "react";
-import { useQuery } from "@tanstack/react-query";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -9,7 +8,6 @@ import { Receipt, type ReceiptData } from "./Receipt";
 import { SmsReceiptPanel } from "./SmsReceiptPanel";
 import { toast } from "sonner";
 import { sendTransactionalEmail } from "@/lib/email/send";
-import { supabase } from "@/integrations/supabase/client";
 import type { CountryCode } from "libphonenumber-js";
 import { isNativeMode } from "@/lib/native";
 import { userFacingError } from "@/lib/user-error";
@@ -46,20 +44,7 @@ export function ReceiptDialog({
   const planGate = usePlanGate();
   const smsIncluded = planGate.canFeature("sms_receipts");
 
-  // Fetch SMS default country for the store when needed (owner/manager can read).
-  const { data: smsSettings } = useQuery({
-    queryKey: ["sms-settings-default-country"],
-    enabled: smsIncluded,
-    queryFn: async () => {
-      const { data } = await supabase
-        .from("sms_settings")
-        .select("default_country, enabled")
-        .maybeSingle();
-      return data as { default_country: string; enabled: boolean } | null;
-    },
-    staleTime: 5 * 60_000,
-  });
-  const defaultCountry = ((smsSettings?.default_country as CountryCode) || "US") as CountryCode;
+  const defaultCountry: CountryCode = "US";
 
   // Reset panel state when dialog opens for a new receipt
   useEffect(() => {

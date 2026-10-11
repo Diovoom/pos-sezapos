@@ -162,26 +162,24 @@ export const Route = createFileRoute("/api/sms/send")({
           }
         }
 
-        // Load SMS settings
-        const { data: settings } = await admin
+        // Platform credentials are server-only. Legacy store configuration is a
+        // compatibility fallback so existing merchants keep SMS receipts working.
+        const { data: platformConfig, error: platformError } = await (admin.from as any)("platform_sms_settings")
+          .select("provider,credentials,sender_id,enabled")
+          .eq("id", "global").maybeSingle();
+        // During a staged rollout this table may not exist until migration is applied.
+        if (platformError && !["42P01", "PGRST205"].includes(String(platformError.code))) {
+          return jsonResponse({ error: "SMS service is temporarily unavailable." }, { status: 503 });
+        }
+        const { data: storeConfig } = await admin
           .from("sms_settings")
           .select("provider, credentials, sender_id, enabled")
           .eq("store_id", storeId)
           .maybeSingle();
-
-        if (!settings) {
-          return jsonResponse(
-            { error: "SMS is not configured. Open Settings → SMS Setup." },
-            { status: 400 },
-          );
+        const settings = platformConfig ?? storeConfig;
+        if (!settings || !settings.enabled) {
+          return jsonResponse({ error: "SMS receipts are not currently available. Contact SEZA Support." }, { status: 400 });
         }
-        if (!settings.enabled && payload.test !== true) {
-          return jsonResponse(
-            { error: "SMS delivery is disabled. Enable it in Settings → SMS Setup." },
-            { status: 400 },
-          );
-        }
-
         const provider = settings.provider as SmsProviderId;
         const result = await sendViaProvider(provider, {
           to,
@@ -204,15 +202,6 @@ export const Route = createFileRoute("/api/sms/send")({
           idempotency_key: payload.idempotencyKey ?? null,
         });
 
-        if (payload.test === true) {
-          await admin
-            .from("sms_settings")
-            .update({
-              last_status: result.ok ? "connected" : "failed",
-              last_checked_at: new Date().toISOString(),
-            })
-            .eq("store_id", storeId);
-        }
 
         if (!result.ok) {
           console.warn("SMS send failed", {

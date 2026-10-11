@@ -10,28 +10,7 @@ import { toast } from "sonner";
 import { userFacingError } from "@/lib/errors/user-facing";
 import { Loader2, Upload, Trash2, Image as ImageIcon } from "lucide-react";
 import { logAudit } from "@/lib/audit-log";
-
-const MAX_DIM = 512;
-const MAX_BYTES = 220_000;
-
-async function fileToResizedDataUrl(file: File): Promise<string> {
-  if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type)) {
-    throw new Error("Use PNG, JPG, or WEBP");
-  }
-  const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, MAX_DIM / Math.max(bmp.width, bmp.height));
-  const w = Math.round(bmp.width * scale);
-  const h = Math.round(bmp.height * scale);
-  const canvas = document.createElement("canvas");
-  canvas.width = w;
-  canvas.height = h;
-  const ctx = canvas.getContext("2d")!;
-  ctx.drawImage(bmp, 0, 0, w, h);
-  let url = canvas.toDataURL("image/png");
-  if (url.length > MAX_BYTES) url = canvas.toDataURL("image/webp", 0.9);
-  if (url.length > MAX_BYTES) url = canvas.toDataURL("image/jpeg", 0.85);
-  return url;
-}
+import { uploadStoreLogo, storeLogoFilename } from "@/lib/branding/store-logo";
 
 export function BusinessBrandingPanel() {
   const qc = useQueryClient();
@@ -91,7 +70,8 @@ export function BusinessBrandingPanel() {
     input.value = "";
     if (!file) return;
     try {
-      const url = await fileToResizedDataUrl(file);
+      if (!storeId) throw new Error("Your store is not available.");
+      const { url } = await uploadStoreLogo(storeId, field, file);
       await save(field, url);
     } catch (e) {
       toast.error(userFacingError(e, "Upload failed"));
@@ -125,7 +105,8 @@ export function BusinessBrandingPanel() {
       </div>
       <div className="flex-1 min-w-0">
         <div className="font-medium text-sm">{label}</div>
-        <p className="text-xs text-muted-foreground mb-3">{description}</p>
+        <p className="text-xs text-muted-foreground mb-1">{description}</p>
+        <p className="mb-3 max-w-60 truncate text-xs text-muted-foreground">{storeLogoFilename(url) || "No logo uploaded"}</p>
         <div className="flex flex-wrap gap-2">
           <input
             ref={inputRef}
