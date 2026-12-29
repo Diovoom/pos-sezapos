@@ -6,6 +6,29 @@ const ADMIN_HOST = "admin.sezapos.com";
 const LEGACY_POS_HOST = "pos.sezapos.com";
 const KEYY_BEAUTY_HOST = "keyybeauty.sezapos.com";
 
+const DASHBOARD_PATH_PREFIXES = [
+  "/auth", "/signup", "/select-plan", "/reset-password", "/dashboard",
+  "/sales", "/products", "/inventory", "/customers", "/employees",
+  "/payroll", "/shifts", "/reports", "/devices", "/settings", "/help",
+  "/setup", "/onboarding", "/customer-display",
+];
+
+export function isDashboardPath(path: string): boolean {
+  return DASHBOARD_PATH_PREFIXES.some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
+}
+
+// Canonicalize HTML navigations before running SSR; never redirect an API
+// call, asset, form submission, preview or another SEZA subdomain.
+export function canonicalHtmlRedirect(request: Request): URL | null {
+  if (request.method !== "GET" || !(request.headers.get("accept") ?? "").toLowerCase().includes("text/html")) return null;
+  const url = new URL(request.url);
+  if (!MARKETING_HOSTS.has(url.hostname.toLowerCase()) || !isDashboardPath(url.pathname)) return null;
+  url.protocol = "https:";
+  url.hostname = DASHBOARD_HOST;
+  url.port = "";
+  return url;
+}
+
 function hostnameOnly(host: string | null | undefined): string {
   return (host ?? "").trim().toLowerCase().split(":")[0] ?? "";
 }

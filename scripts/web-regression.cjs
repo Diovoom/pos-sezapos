@@ -483,6 +483,62 @@ test('public trial buttons leave marketing for owner signup, preserving each sel
   }
 });
 
+test('marketing HTML login and signup links canonicalize before SSR, preserving query parameters', async () => {
+  const host = load('src/lib/host.ts');
+  const calls = [];
+  const server = load('src/server.ts', {
+    './lib/error-capture': { consumeLastCapturedError: () => null },
+    './lib/error-page': { renderErrorPage: () => 'error' },
+    './lib/host': host,
+    '@tanstack/react-start/server-entry': { default: { fetch: (req) => {
+      calls.push(req.url); return new Response('ok', { headers: { 'content-type': 'text/html' } });
+    } } },
+  }).default;
+  const html = url => new Request(url, { headers: { accept: 'text/html' } });
+  for (const [from, to] of [
+    ['https://sezapos.com/signup?plan=starter', 'https://dashboard.sezapos.com/signup?plan=starter'],
+    ['https://www.sezapos.com/auth/callback?code=fixture', 'https://dashboard.sezapos.com/auth/callback?code=fixture'],
+    ['https://sezapos.com/employees/fixture', 'https://dashboard.sezapos.com/employees/fixture'],
+    ['https://sezapos.com/dashboard', 'https://dashboard.sezapos.com/dashboard'],
+  ]) {
+    const response = await server.fetch(html(from), {}, {});
+    assert.equal(response.status, 302);
+    assert.equal(response.headers.get('location'), to);
+    assert.equal(response.headers.get('cache-control'), 'no-store');
+    assert.equal(response.headers.get('vary'), 'Accept');
+    assert.match(response.headers.get('strict-transport-security'), /includeSubDomains/);
+  }
+  assert.deepEqual(calls, [], 'redirect must not run the application SSR handler');
+  const untouched = [
+    html('https://sezapos.com/authentic'), html('https://sezapos.com/'),
+    html('https://sezapos.com/api/public/health'), html('https://sezapos.com/assets/app.js'),
+    html('https://dashboard.sezapos.com/signup?plan=pro'), html('https://admin.sezapos.com/admin'),
+    html('https://keyybeauty.sezapos.com/dashboard'), html('http://127.0.0.1:4317/dashboard'),
+    new Request('https://sezapos.com/signup', { method: 'POST', headers: { accept: 'text/html' } }),
+    new Request('https://sezapos.com/auth', { headers: { accept: 'application/json' } }),
+  ];
+  for (const req of untouched) assert.equal(host.canonicalHtmlRedirect(req), null, req.url);
+  const response = await server.fetch(html('https://dashboard.sezapos.com/signup?plan=pro'), {}, {});
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  assert.equal(calls.length, 1);
+});
+
+test('protected owner and admin layouts retain their session gates, loading UI and document login redirects', () => {
+  for (const [file, login] of [
+    ['src/routes/_dashboard/route.tsx', '/auth'],
+    ['src/routes/_adminApp/route.tsx', '/admin/auth'],
+  ]) {
+    const text = source(file);
+    assert.match(text, /ssr: false/);
+    assert.match(text, /pendingComponent:.*[\s\S]*?Checking session/);
+    assert.match(text, /beforeLoad: async[\s\S]*?supabase\.auth\.getUser\(\)/);
+    assert.ok(text.includes('throw redirect({ to: "' + login + '", reloadDocument: true, replace: true });'));
+  }
+  assert.match(source('src/routes/_dashboard/route.tsx'), /ownsProfileStore/);
+  assert.match(source('src/routes/_adminApp/route.tsx'), /PLATFORM_ROLES/);
+});
+
 (async () => {
   for (const [name, run] of tests) { await run(); console.log(`PASS ${name}`); }
   console.log(`${tests.length}/${tests.length} web regression checks passed`);

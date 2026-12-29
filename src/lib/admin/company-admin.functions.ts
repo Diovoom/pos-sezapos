@@ -140,6 +140,19 @@ async function updateSupportTicketCompat(
   throw new Error("Support case update could not be applied to the current database schema");
 }
 
+// A stale tab must not overwrite a claim or a lifecycle transition made by
+// another admin. Read markers deliberately are not part of this predicate.
+async function updateSupportCaseState(admin: any, ticket: any, patch: Record<string, unknown>) {
+  let query = admin.from("support_tickets").update(patch)
+    .eq("id", ticket.id).eq("status", ticket.status);
+  query = ticket.assigned_admin_id
+    ? query.eq("assigned_admin_id", ticket.assigned_admin_id)
+    : query.is("assigned_admin_id", null);
+  const { data, error } = await query.select("id").maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("This case changed in another window. Refresh before continuing.");
+}
+
 async function readPlatformSettingsAuditFallback(supabaseAdmin: any) {
   const { data, error } = await supabaseAdmin
     .from("audit_log")
@@ -1057,6 +1070,22 @@ async function auditSupportBestEffort(
   }
 }
 
+async function optionalSupportRead(query: any, label: string) {
+  try {
+    const result = await query;
+    if (result?.error) {
+      console.warn("Optional support context unavailable", {
+        label,
+        error: result.error?.message ?? String(result.error),
+      });
+    }
+    return result ?? { data: null, count: 0 };
+  } catch (error) {
+    console.warn("Optional support context unavailable", { label, error });
+    return { data: null, count: 0, error };
+  }
+}
+
 export const adminGetSupportCase = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
   .inputValidator((data: { ticketId: string }) => data)
@@ -1071,8 +1100,8 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
     if (!ticket) throw new Error("Support case not found");
 
     const [
-      { data: notes },
-      { data: events },
+      { data: notes, error: notesError },
+      { data: events, error: eventsError },
       { data: store },
       { data: assignee },
       { data: requester },
@@ -1083,40 +1112,69 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
         .select("*")
         .eq("ticket_id", data.ticketId)
         .order("created_at", { ascending: true }),
-      (supabaseAdmin.from as any)("support_ticket_events")
-        .select("*")
-        .eq("ticket_id", data.ticketId)
-        .order("created_at", { ascending: true }),
-      ticket.store_id
-        ? supabaseAdmin
-            .from("stores")
-            .select("id,name,email,phone,store_code,plan_tier,plan_status")
-            .eq("id", ticket.store_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      ticket.assigned_admin_id
-        ? supabaseAdmin
-            .from("profiles")
-            .select("id,email,full_name")
-            .eq("id", ticket.assigned_admin_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      ticket.requester_id
-        ? supabaseAdmin
-            .from("profiles")
-            .select("id,email,full_name,employee_id,status")
-            .eq("id", ticket.requester_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      ticket.device_registration_id
-        ? supabaseAdmin
-            .from("device_registrations")
-            .select("id,label,status,platform,last_seen_at")
-            .eq("id", ticket.device_registration_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
+      optionalSupportRead(
+        (supabaseAdmin.from as any)("support_ticket_events")
+          .select("*")
+          .eq("ticket_id", data.ticketId)
+          .order("created_at", { ascending: true }),
+        "case events",
+      ),
+      optionalSupportRead(
+        ticket.store_id
+          ? supabaseAdmin
+              .from("stores")
+              .select("id,name,email,phone,store_code,plan_tier,plan_status")
+              .eq("id", ticket.store_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "store context",
+      ),
+      optionalSupportRead(
+        ticket.assigned_admin_id
+          ? supabaseAdmin
+              .from("profiles")
+              .select("id,email,full_name")
+              .eq("id", ticket.assigned_admin_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "assignee context",
+      ),
+      optionalSupportRead(
+        ticket.requester_id
+          ? supabaseAdmin
+              .from("profiles")
+              .select("id,email,full_name,employee_id,status")
+              .eq("id", ticket.requester_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "requester context",
+      ),
+      optionalSupportRead(
+        ticket.device_registration_id
+          ? supabaseAdmin
+              .from("device_registrations")
+              .select("id,label,status,platform,last_seen_at")
+              .eq("id", ticket.device_registration_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "attached device",
+      ),
     ]);
 
+    if (notesError) throw new Error(notesError.message);
+    let lifecycleEvents = events ?? [];
+    if (eventsError && isMissingRelationError(eventsError, "support_ticket_events")) {
+      const { data: history } = await optionalSupportRead(supabaseAdmin.from("audit_log")
+        .select("id,actor_id,actor_email,action,details,created_at")
+        .eq("entity", "ticket").eq("entity_id", data.ticketId)
+        .order("created_at", { ascending: true }), "case audit history");
+      lifecycleEvents = (history ?? []).map((event: any) => ({
+        ...event,
+        event_type: String(event.action).replace(/^admin\.ticket\./, ""),
+        from_status: event.details?.from ?? null,
+        to_status: event.details?.to ?? null,
+      }));
+    }
     const noteAuthorIds = Array.from(
       new Set((notes ?? []).map((note: any) => note.author_id).filter(Boolean)),
     );
@@ -1145,14 +1203,8 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       };
     });
 
-    try {
-      await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
-        last_admin_read_at: new Date().toISOString(),
-      });
-    } catch {
-      // Reading a case must never fail because an optional read-marker column
-      // has not reached production yet.
-    }
+    // Fetching is side-effect free. Background bubble queries must not mark
+    // unseen messages read or generate another Realtime refetch.
 
     const publicMessages = enrichedNotes.filter((note: any) => !note.internal);
     const problemMessage =
@@ -1173,7 +1225,7 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
         supportSessionsRes,
         subscriptionsRes,
         auditRes,
-      ] = await Promise.all([
+      ] = (await Promise.allSettled([
         supabaseAdmin
           .from("device_registrations")
           .select("id,label,status,platform,last_seen_at,status_snapshot,app_version,last_sync_at,updated_at")
@@ -1216,7 +1268,7 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
           .order("updated_at", { ascending: false })
           .limit(6),
         (supabaseAdmin.from as any)("admin_support_sessions")
-          .select("id,status,client_capability,requested_at,started_at,ended_at,expires_at,decision_note")
+          .select("id,status,client_capability,requested_at,started_at,ended_at,expires_at,decision_note,reason")
           .eq("store_id", ticket.store_id)
           .order("requested_at", { ascending: false })
           .limit(8),
@@ -1232,7 +1284,11 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
           .eq("store_id", ticket.store_id)
           .order("created_at", { ascending: false })
           .limit(20),
-      ]);
+      ])).map((result) =>
+        result.status === "fulfilled"
+          ? result.value
+          : { data: null, count: 0, error: result.reason },
+      ) as any[];
 
       const devices = devicesRes.data ?? [];
       if (resolvedDevice?.id) {
@@ -1251,6 +1307,13 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       const lastSeenMs = latestDevice?.last_seen_at ? new Date(latestDevice.last_seen_at).getTime() : 0;
 
       diagnostics = {
+        unavailable: [
+          ["Devices", devicesRes], ["Recent sales", recentSalesRes],
+          ["Sales totals", sales24hRes], ["Offline totals", offline24hRes],
+          ["Payment attempts", attemptsRes], ["Terminals", terminalsRes],
+          ["Register sessions", registerSessionsRes], ["Screen sharing", supportSessionsRes],
+          ["Subscription", subscriptionsRes], ["Audit history", auditRes],
+        ].filter(([, result]: any) => result.error).map(([label]) => label),
         generated_at: new Date().toISOString(),
         device_online: Boolean(lastSeenMs && Date.now() - lastSeenMs < 2 * 60 * 1000),
         latest_device: latestDevice,
@@ -1277,8 +1340,11 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       };
     }
 
+    const previousInvestigation = [...lifecycleEvents].reverse().find((event: any) => event.event_type === "investigation_started");
     const compatibleTicket = {
       ...ticket,
+      investigation_started_at: ticket.investigation_started_at ?? previousInvestigation?.created_at ?? null,
+      investigation_started_by: ticket.investigation_started_by ?? previousInvestigation?.actor_id ?? null,
       chat_status:
         ticket.chat_status ??
         (["resolved", "closed"].includes(String(ticket.status)) ? "ended" : "active"),
@@ -1291,7 +1357,7 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       messages: publicMessages,
       problem_message: problemMessage,
       internal_notes: enrichedNotes.filter((note: any) => note.internal),
-      events: events ?? [],
+      events: lifecycleEvents,
       store: store ?? null,
       assignee: assignee ?? null,
       requester: requester ?? null,
@@ -1315,13 +1381,14 @@ export const adminClaimSupportCase = createServerFn({ method: "POST" })
       throw new Error("This case is already claimed by another admin");
     }
 
-    await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
+    if (["resolved", "closed"].includes(ticket.status)) throw new Error("Reopen this case before claiming it");
+    if (ticket.assigned_admin_id === context.userId) return { ok: true };
+    await updateSupportCaseState(supabaseAdmin, ticket, {
       assigned_admin_id: context.userId,
       claimed_at: new Date().toISOString(),
       chat_status: "active",
       chat_ended_at: null,
       chat_ended_by: null,
-      last_admin_read_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     });
 
@@ -1364,7 +1431,8 @@ export const adminReleaseSupportCase = createServerFn({ method: "POST" })
     }
 
     const reason = cleanText(data.reason || "Released for another support admin.", 1000);
-    await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
+    await updateSupportCaseState(supabaseAdmin, ticket, {
+      status: ["investigating", "in_progress"].includes(ticket.status) ? "open" : ticket.status,
       assigned_admin_id: null,
       claimed_at: null,
       updated_at: new Date().toISOString(),
@@ -1412,6 +1480,11 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
       .maybeSingle();
     if (!ticket) throw new Error("Support case not found");
 
+    if (ticket.assigned_admin_id && ticket.assigned_admin_id !== context.userId) {
+      throw new Error("Only the assigned admin can change this case. Ask them to release it first.");
+    }
+    // Repeated clicks/replays acknowledge the already-persisted state.
+    if (ticket.status === data.status) return { ok: true };
     const currentStatus =
       (
         {
@@ -1420,6 +1493,14 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
           waiting_customer: "waiting_for_merchant",
         } as Record<string, string>
       )[String(ticket.status)] ?? String(ticket.status);
+
+    if (
+      ["open", "investigating", "waiting_for_merchant"].includes(currentStatus) &&
+      ticket.assigned_admin_id &&
+      ticket.assigned_admin_id !== context.userId
+    ) {
+      throw new Error("This active case is already assigned to another admin");
+    }
 
     const allowedTransitions: Record<string, string[]> = {
       open: ["investigating", "waiting_for_merchant", "resolved", "closed"],
@@ -1440,6 +1521,8 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
     let eventType = "status_changed";
     if (data.status === "investigating") {
       patch.claimed_at = ticket.claimed_at ?? now;
+      patch.investigation_started_at = now;
+      patch.investigation_started_by = context.userId;
       patch.chat_status = "active";
       patch.chat_ended_at = null;
       patch.chat_ended_by = null;
@@ -1488,7 +1571,7 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
 
     const reason = cleanText(data.reason, 2000);
     patch.updated_at = now;
-    await updateSupportTicketCompat(supabaseAdmin, data.ticketId, patch);
+    await updateSupportCaseState(supabaseAdmin, ticket, patch);
 
     await insertCaseEvent(
       supabaseAdmin,
@@ -1502,6 +1585,8 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
         reason: reason || null,
         resolution_summary: patch.resolution_summary ?? null,
         resolution_code: patch.resolution_code ?? null,
+        assigned_admin_id: patch.assigned_admin_id ?? ticket.assigned_admin_id ?? null,
+        investigation_started_at: data.status === "investigating" ? (patch.claimed_at ?? now) : null,
       },
     );
     await auditSupportBestEffort(supabaseAdmin, context, identity, {
@@ -1576,6 +1661,12 @@ export const adminSendSupportMessage = createServerFn({ method: "POST" })
       .maybeSingle();
     if (!ticket) throw new Error("Support case not found");
 
+    if (!data.internal && ticket.assigned_admin_id !== context.userId) {
+      throw new Error("Claim this case before replying");
+    }
+    if (!data.internal && (["resolved", "closed"].includes(ticket.status) || ticket.chat_status === "ended")) {
+      throw new Error("Reopen the case before replying");
+    }
     const enhancedMessage = await (supabaseAdmin.from as any)("support_ticket_notes").insert({
       ticket_id: data.ticketId,
       author_id: context.userId,
@@ -1585,6 +1676,9 @@ export const adminSendSupportMessage = createServerFn({ method: "POST" })
       sender_kind: "admin",
     });
     if (enhancedMessage.error) {
+      if (missingColumnName(enhancedMessage.error) !== "sender_kind") {
+        throw new Error(enhancedMessage.error.message);
+      }
       const fallbackMessage = await supabaseAdmin.from("support_ticket_notes").insert({
         ticket_id: data.ticketId,
         author_id: context.userId,
@@ -1597,7 +1691,6 @@ export const adminSendSupportMessage = createServerFn({ method: "POST" })
 
     if (!data.internal) {
       const patch: Record<string, unknown> = {
-        last_admin_read_at: new Date().toISOString(),
         chat_status: ticket.chat_status === "ended" ? "ended" : "active",
       };
       if (!ticket.first_response_at) patch.first_response_at = new Date().toISOString();
@@ -1731,17 +1824,22 @@ export const adminListCommunications = createServerFn({ method: "POST" })
 
 export const adminMarkCommunicationRead = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
-  .inputValidator((data: { ticketId: string }) => data)
+  .inputValidator((data: { ticketId: string; readThrough?: string }) => data)
   .handler(async ({ data, context }) => {
     await ensureSupportStaff(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    try {
-      await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
-        last_admin_read_at: new Date().toISOString(),
-      });
-    } catch {
-      /* optional read marker */
-    }
+    // Old tabs without a displayed-message watermark cannot advance read state.
+    if (!data.readThrough) return { ok: true };
+    const stamp = new Date(data.readThrough);
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(data.readThrough)
+      || !Number.isFinite(stamp.getTime()) || stamp.getTime() > Date.now()) throw new Error("Invalid read marker");
+    // Preserve PostgreSQL microseconds; Date.toISOString() would round down.
+    const readThrough = data.readThrough;
+    const { error } = await (supabaseAdmin.from as any)("support_tickets")
+      .update({ last_admin_read_at: readThrough })
+      .eq("id", data.ticketId)
+      .or(`last_admin_read_at.is.null,last_admin_read_at.lt.${readThrough}`);
+    if (error) throw new Error(error.message);
     return { ok: true };
   });
 
@@ -1913,7 +2011,13 @@ export const adminGetPrivateBusinessWorkspace = createServerFn({ method: "GET" }
         )
       : emptyRows;
 
-    const devices = devicesResult.data ?? [];
+    const { data: readerDiagnostics } = await withTimeout(
+      (supabaseAdmin.from as any)("admin_device_diagnostics")
+        .select("device_id,diagnostic,app_version,received_at").eq("store_id", storeId),
+      emptyRows, 3000,
+    );
+    const readerDiagnosticByDevice = new Map((readerDiagnostics ?? []).map((row: any) => [row.device_id, row]));
+    const devices = (devicesResult.data ?? []).map((device: any) => ({ ...device, reader_diagnostic: readerDiagnosticByDevice.get(device.id) ?? null }));
     const tickets = (ticketsResult.data ?? []).map((ticket: any) => ({
       ...ticket,
       chat_status: ["resolved", "closed"].includes(String(ticket.status)) ? "ended" : "active",
@@ -2031,7 +2135,6 @@ export const adminListPlatformIncidents = createServerFn({ method: "POST" })
       generated_at: new Date().toISOString(),
     };
   });
-
 
 // SMS providers are configured by SEZA platform staff, never by merchants.
 // Only masked state is returned to the browser; secrets remain in the server database.

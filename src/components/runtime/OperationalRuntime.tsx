@@ -11,7 +11,7 @@ import {
 } from "@/lib/owner-query-cache";
 import { clearOwnerLoginIntent, clearOwnerSessionIdentity } from "@/lib/owner-session-lock";
 import { detectAndPersistNative, isPathAllowedInNative } from "@/lib/native";
-import { currentApp, dashboardUrl, marketingUrl } from "@/lib/host";
+import { currentApp, isDashboardPath, dashboardUrl, marketingUrl } from "@/lib/host";
 import { applyLanguage } from "@/i18n";
 import { GlobalLanguageRuntime } from "@/components/i18n/GlobalLanguageRuntime";
 import { NativeLoadingOverlay } from "@/components/NativeLoadingOverlay";
@@ -130,31 +130,7 @@ export function OperationalRuntime({
     const path = window.location.pathname;
     const suffix = `${path}${window.location.search}${window.location.hash}`;
 
-    const dashboardPrefixes = [
-      "/auth",
-      "/signup",
-      "/select-plan",
-      "/reset-password",
-      "/dashboard",
-      "/sales",
-      "/products",
-      "/inventory",
-      "/customers",
-      "/employees",
-      "/payroll",
-      "/shifts",
-      "/reports",
-      "/devices",
-      "/settings",
-      "/help",
-      "/setup",
-      "/onboarding",
-      "/customer-display",
-    ];
-
-    const isDashboardPath = dashboardPrefixes.some(
-      (prefix) => path === prefix || path.startsWith(`${prefix}/`),
-    );
+    const dashboardPath = isDashboardPath(path);
 
     if (app === "admin") {
       if (path === "/" || (!path.startsWith("/admin") && !path.startsWith("/reset-password"))) {
@@ -200,12 +176,12 @@ export function OperationalRuntime({
         });
         return;
       }
-      if (!isDashboardPath) window.location.replace(marketingUrl(suffix));
+      if (!dashboardPath) window.location.replace(marketingUrl(suffix));
       return;
     }
 
     // Defensive fallback for future non-marketing hosts.
-    if (isDashboardPath) window.location.replace(dashboardUrl(suffix));
+    if (dashboardPath) window.location.replace(dashboardUrl(suffix));
   }, []);
 
   useEffect(() => {

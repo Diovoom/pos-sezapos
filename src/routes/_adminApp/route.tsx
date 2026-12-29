@@ -54,12 +54,18 @@ import { PLATFORM_ROLES } from "@/lib/platform-roles";
 
 export const Route = createFileRoute("/_adminApp")({
   ssr: false,
+  pendingComponent: () => (
+    <div className="flex min-h-screen items-center justify-center bg-surface px-4 text-sm text-muted-foreground" role="status">
+      Checking session…
+    </div>
+  ),
+  pendingMinMs: 500,
   head: () => ({
     meta: [{ name: "robots", content: "noindex, nofollow" }, { title: "SEZA Admin" }],
   }),
   beforeLoad: async () => {
     const { data, error } = await supabase.auth.getUser();
-    if (error || !data.user) throw redirect({ to: "/admin/auth" });
+    if (error || !data.user) throw redirect({ to: "/admin/auth", reloadDocument: true, replace: true });
     const { data: roles, error: rolesErr } = await supabase
       .from("user_roles")
       .select("role")
@@ -74,7 +80,7 @@ export const Route = createFileRoute("/_adminApp")({
         details: { path: "/admin", reason: "not_platform_staff" },
       }).catch(() => {});
       await supabase.auth.signOut();
-      throw redirect({ to: "/admin/auth" });
+      throw redirect({ to: "/admin/auth", reloadDocument: true, replace: true });
     }
     return { user: data.user };
   },

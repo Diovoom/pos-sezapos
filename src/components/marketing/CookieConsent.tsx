@@ -95,18 +95,17 @@ export function CookieConsent() {
   return (
     <>
       {visible && (
-        <div className="fixed inset-x-3 bottom-3 z-[80] mx-auto max-w-5xl rounded-2xl border border-slate-200/90 bg-white p-4 shadow-lg sm:bottom-5 sm:p-5 dark:border-white/10 dark:bg-slate-950">
-          <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+        <div role="region" aria-label="Cookie preferences" className="fixed inset-x-3 bottom-3 z-[80] mx-auto max-w-5xl rounded-2xl border border-slate-200/90 bg-white p-3 shadow-lg sm:bottom-5 sm:p-4 dark:border-white/10 dark:bg-slate-950">
+          <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex min-w-0 gap-3">
-              <div className="grid size-10 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary">
+              <div className="hidden size-10 shrink-0 place-items-center rounded-xl bg-primary/10 text-primary sm:grid">
                 <Cookie className="size-5" />
               </div>
               <div>
                 <div className="font-semibold text-foreground">Your privacy choices</div>
                 <p className="mt-1 max-w-2xl text-sm leading-relaxed text-muted-foreground">
-                  SEZA uses necessary storage to keep the website secure and remember your choices.
-                  Optional analytics and marketing technologies stay off unless you allow them. Read
-                  our{" "}
+                  Necessary cookies keep SEZA secure. Optional analytics and marketing stay off
+                  unless you allow them. Read our{" "}
                   <Link
                     to="/legal/$slug"
                     params={{ slug: "cookies" }}
@@ -118,14 +117,14 @@ export function CookieConsent() {
                 </p>
               </div>
             </div>
-            <div className="flex flex-wrap gap-2 lg:justify-end">
-              <Button variant="ghost" size="sm" onClick={() => setPreferencesOpen(true)}>
-                <SlidersHorizontal className="size-4" /> Manage
+            <div className="flex flex-wrap gap-1.5 lg:shrink-0 lg:justify-end">
+              <Button variant="ghost" size="sm" className="h-10 px-2 sm:h-8 sm:px-3" onClick={() => setPreferencesOpen(true)}>
+                <SlidersHorizontal className="hidden size-4 sm:block" /> Manage
               </Button>
-              <Button variant="outline" size="sm" onClick={() => save(false, false)}>
+              <Button variant="outline" size="sm" className="h-10 flex-1 px-2 sm:h-8 sm:flex-none sm:px-3" onClick={() => save(false, false)}>
                 Necessary only
               </Button>
-              <Button size="sm" onClick={() => save(true, true)}>
+              <Button variant="outline" size="sm" className="h-10 flex-1 px-2 sm:h-8 sm:flex-none sm:px-3" onClick={() => save(true, true)}>
                 Accept all
               </Button>
             </div>
