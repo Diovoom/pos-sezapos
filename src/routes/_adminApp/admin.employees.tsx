@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -47,7 +48,7 @@ function roleLabel(role: string) {
 function EmployeesPage() {
   const load = useServerFn(adminListCompanyEmployees);
   const { data: permissions } = useAdminPermissions();
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["admin_company_employees"],
     queryFn: () => load(),
     refetchInterval: 60_000,
@@ -73,6 +74,8 @@ function EmployeesPage() {
   const departments = Array.from(
     new Set((data?.rows ?? []).map((row: any) => row.department).filter(Boolean)),
   );
+
+  if (isError) return <AdminQueryFailure label="company employees" retry={refetch} />;
 
   return (
     <div className="space-y-6">

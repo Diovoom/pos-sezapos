@@ -288,19 +288,19 @@ function LandingPage() {
   return (
     <MarketingShell>
       <section className="relative isolate overflow-hidden">
-        <div className="mx-auto max-w-7xl px-6 pb-20 pt-8 sm:pt-12 lg:px-8 lg:pb-28 lg:pt-16">
+        <div className="mx-auto max-w-7xl px-6 pb-20 pt-6 sm:pt-12 lg:px-8 lg:pb-28 lg:pt-12">
           <div className="mx-auto max-w-4xl text-center">
             <Reveal>
-              <h1 className="text-balance text-5xl font-black tracking-[-0.045em] text-slate-950 sm:text-6xl lg:text-[5.25rem] lg:leading-[0.98] dark:text-white">
+              <h1 className="text-balance text-[2.625rem] leading-[1.04] font-black tracking-[-0.045em] text-slate-950 sm:text-6xl lg:text-[5.25rem] lg:leading-[0.98] dark:text-white">
                 <span className="block">Everything your store needs</span>
                 <span className="block">Working as one.</span>
               </h1>
-              <p className="mx-auto mt-7 max-w-3xl text-pretty text-lg leading-8 text-slate-600 sm:text-xl dark:text-slate-300">
+              <p className="mx-auto mt-5 max-w-3xl text-pretty text-base leading-7 text-slate-600 sm:mt-7 sm:text-xl sm:leading-8 dark:text-slate-300">
                 SEZA brings the register hardware and software together so you can ring up sales,
                 manage inventory, control cash, run employee shifts, send receipts and understand
                 the day from one complete POS system.
               </p>
-              <div className="mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row">
+              <div className="mt-7 flex flex-col items-center justify-center gap-3 sm:mt-9 sm:flex-row">
                 <Button
                   asChild
                   size="lg"

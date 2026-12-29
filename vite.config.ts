@@ -1,4 +1,5 @@
 import { defineConfig, loadEnv } from "vite";
+import { cloudflare } from "@cloudflare/vite-plugin";
 import { tanstackStart } from "@tanstack/react-start/plugin/vite";
 import viteReact from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
@@ -23,7 +24,13 @@ export default defineConfig(({ mode }) => {
   }
 
   return {
-    plugins: [tanstackStart(), tailwindcss(), tsConfigPaths(), viteReact()],
+    plugins: [
+      cloudflare({ viteEnvironment: { name: "ssr" } }),
+      tanstackStart(),
+      tailwindcss(),
+      tsConfigPaths(),
+      viteReact(),
+    ],
     // Preserve SEZA's original Tailwind v4 source(none) + @source behavior.
     // Vite 8/Lightning CSS can choke on the Tailwind import modifier during minification.
     // Disabling CSS minification avoids changing global styling just to make the build pass.

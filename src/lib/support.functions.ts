@@ -93,7 +93,9 @@ export const createMerchantSupportCase = createServerFn({ method: "POST" })
       .single();
     if (error) throw error;
 
+    const noteId = crypto.randomUUID();
     const { error: noteError } = await admin.from("support_ticket_notes").insert({
+      id: noteId,
       ticket_id: ticket.id,
       author_id: context.userId,
       author_email: profile.email || null,
@@ -115,6 +117,14 @@ export const createMerchantSupportCase = createServerFn({ method: "POST" })
       storeId: profile.store_id,
       action: "created",
     });
+
+    try {
+      const { notifyAdminSupportBestEffort } = await import("@/lib/admin/support-alerts.server");
+      await notifyAdminSupportBestEffort(admin, {
+        ticketId: ticket.id, eventId: noteId, ticketNumber: ticket.ticket_number,
+        kind: priority === "urgent" ? "urgent_case" : "live_chat",
+      });
+    } catch { /* the committed support case remains available */ }
 
     return { id: ticket.id as string, ticketNumber: ticket.ticket_number as number | null };
   });
@@ -159,7 +169,9 @@ export const merchantReplySupportCase = createServerFn({ method: "POST" })
       if (reopenError) throw reopenError;
     }
 
+    const noteId = crypto.randomUUID();
     const { error: noteError } = await admin.from("support_ticket_notes").insert({
+      id: noteId,
       ticket_id: ticketId,
       author_id: context.userId,
       author_email: profile.email || null,
@@ -186,6 +198,13 @@ export const merchantReplySupportCase = createServerFn({ method: "POST" })
       storeId: profile.store_id,
       action: "reply",
     });
+
+    try {
+      const { notifyAdminSupportBestEffort } = await import("@/lib/admin/support-alerts.server");
+      await notifyAdminSupportBestEffort(admin, {
+        ticketId, eventId: noteId, ticketNumber: ticket.ticket_number, kind: "live_chat",
+      });
+    } catch { /* the committed support message remains available */ }
 
     return { ok: true, reopened: shouldReopen };
   });

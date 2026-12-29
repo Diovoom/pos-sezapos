@@ -7,6 +7,9 @@ export type SendArgs = {
   senderId?: string | null;
 };
 
+const TIMEOUT_MS = 12_000;
+const E164 = /^\+[1-9]\d{6,14}$/;
+
 function basicAuth(username: string, password: string) {
   return `Basic ${btoa(`${username}:${password}`)}`;
 }
@@ -15,13 +18,51 @@ async function readJson(res: Response) {
   return res.json().catch(() => ({}));
 }
 
+function unavailable(): SmsSendResult {
+  // A timeout or transport error is ambiguous: the provider may have accepted
+  // the message. Do not automatically submit it again.
+  return {
+    ok: false,
+    error: "Text delivery could not be confirmed. Check the provider log before retrying.",
+    deliveryUnknown: true,
+  };
+}
+
+function accepted(id: unknown): SmsSendResult {
+  return typeof id === "string" && id.length > 0 && id.length <= 200
+    ? { ok: true, providerMessageId: id }
+    : unavailable();
+}
+
+function rejected(provider: string, res: Response, code?: unknown): SmsSendResult {
+  if (res.status >= 500 || [408, 409].includes(res.status)) return unavailable();
+  // Third-party messages/raw responses can contain credentials, phone numbers,
+  // message content or URLs. Expose only a bounded numeric diagnostic code.
+  const safeCode =
+    typeof code === "number" && Number.isSafeInteger(code)
+      ? ` (code ${code})`
+      : typeof code === "string" && /^\d{1,8}$/.test(code)
+        ? ` (code ${code})`
+        : "";
+  return {
+    ok: false,
+    error: `${provider} rejected the message${safeCode}. Check the provider settings.`,
+  };
+}
+
 async function sendTwilio({ to, body, credentials, senderId }: SendArgs): Promise<SmsSendResult> {
   const sid = credentials.account_sid?.trim();
   const token = credentials.auth_token?.trim();
-  const from = (senderId || credentials.from_number || "").trim();
-  if (!sid || !token)
-    return { ok: false, error: "Twilio credentials missing (Account SID / Auth Token)" };
-  if (!from) return { ok: false, error: "Twilio sender phone number is not configured" };
+  // A configured verified numeric sender must take precedence over a display
+  // name. Alphanumeric sender IDs are unsupported in US/Canada.
+  const from = (credentials.from_number || senderId || "").trim();
+  if (!sid || !/^AC[a-f0-9]{32}$/i.test(sid) || !token)
+    return {
+      ok: false,
+      error: "Twilio credentials missing or invalid. Check the provider settings.",
+    };
+  if (!E164.test(from) && (to.startsWith("+1") || !/^[a-zA-Z0-9 ]{1,11}$/.test(from)))
+    return { ok: false, error: "A valid Twilio sending phone number is required." };
 
   try {
     const res = await fetch(
@@ -33,14 +74,24 @@ async function sendTwilio({ to, body, credentials, senderId }: SendArgs): Promis
           "Content-Type": "application/x-www-form-urlencoded",
         },
         body: new URLSearchParams({ To: to, From: from, Body: body }).toString(),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
       },
     );
     const json: any = await readJson(res);
-    return res.ok
-      ? { ok: true, providerMessageId: json?.sid, raw: json }
-      : { ok: false, error: json?.message || `Twilio error ${res.status}`, raw: json };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+    if (!res.ok) return rejected("Twilio", res, json?.code);
+    if (["failed", "undelivered", "canceled"].includes(String(json?.status))) {
+      return rejected("Twilio", res, json?.error_code);
+    }
+    if (
+      typeof json?.sid !== "string" ||
+      !/^SM[a-f0-9]{32}$/i.test(json.sid) ||
+      !["accepted", "queued", "sending", "sent", "delivered"].includes(String(json?.status))
+    ) {
+      return unavailable();
+    }
+    return accepted(json.sid);
+  } catch {
+    return unavailable();
   }
 }
 
@@ -48,7 +99,8 @@ async function sendVonage({ to, body, credentials, senderId }: SendArgs): Promis
   const apiKey = credentials.api_key?.trim();
   const apiSecret = credentials.api_secret?.trim();
   const from = (senderId || credentials.from_number || "SEZA POS").trim();
-  if (!apiKey || !apiSecret) return { ok: false, error: "Vonage API key and secret are required" };
+  if (!apiKey || !apiSecret)
+    return { ok: false, error: "Vonage credentials missing. Check the provider settings." };
 
   try {
     const res = await fetch("https://rest.nexmo.com/sms/json", {
@@ -61,19 +113,16 @@ async function sendVonage({ to, body, credentials, senderId }: SendArgs): Promis
         from,
         text: body,
       }).toString(),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const json: any = await readJson(res);
     const message = json?.messages?.[0];
-    if (!res.ok || message?.status !== "0") {
-      return {
-        ok: false,
-        error: message?.["error-text"] || `Vonage error ${res.status}`,
-        raw: json,
-      };
-    }
-    return { ok: true, providerMessageId: message?.["message-id"], raw: json };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+    if (!res.ok) return rejected("Vonage", res);
+    if (!message || typeof message.status !== "string") return unavailable();
+    if (message.status !== "0") return rejected("Vonage", res, message.status);
+    return accepted(message["message-id"]);
+  } catch {
+    return unavailable();
   }
 }
 
@@ -85,7 +134,8 @@ async function sendMessageBird({
 }: SendArgs): Promise<SmsSendResult> {
   const accessKey = credentials.api_key?.trim();
   const originator = (senderId || credentials.from_number || "SEZA POS").trim();
-  if (!accessKey) return { ok: false, error: "MessageBird access key is required" };
+  if (!accessKey)
+    return { ok: false, error: "MessageBird credentials missing. Check the provider settings." };
 
   try {
     const res = await fetch("https://rest.messagebird.com/messages", {
@@ -95,17 +145,12 @@ async function sendMessageBird({
         "Content-Type": "application/x-www-form-urlencoded",
       },
       body: new URLSearchParams({ originator, recipients: to, body }).toString(),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     const json: any = await readJson(res);
-    return res.ok
-      ? { ok: true, providerMessageId: json?.id, raw: json }
-      : {
-          ok: false,
-          error: json?.errors?.[0]?.description || `MessageBird error ${res.status}`,
-          raw: json,
-        };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+    return res.ok ? accepted(json?.id) : rejected("MessageBird", res, json?.errors?.[0]?.code);
+  } catch {
+    return unavailable();
   }
 }
 
@@ -113,9 +158,11 @@ async function sendPlivo({ to, body, credentials, senderId }: SendArgs): Promise
   const authId = (credentials.auth_id || credentials.api_key)?.trim();
   const authToken = (credentials.auth_token || credentials.api_secret)?.trim();
   const src = (senderId || credentials.from_number || "").trim();
-  if (!authId || !authToken)
-    return { ok: false, error: "Plivo Auth ID and Auth Token are required" };
-  if (!src) return { ok: false, error: "Plivo sender number is required" };
+  if (!authId || !authToken || !src)
+    return {
+      ok: false,
+      error: "Plivo credentials or sender missing. Check the provider settings.",
+    };
 
   try {
     const res = await fetch(
@@ -127,14 +174,13 @@ async function sendPlivo({ to, body, credentials, senderId }: SendArgs): Promise
           "Content-Type": "application/json",
         },
         body: JSON.stringify({ src, dst: to, text: body }),
+        signal: AbortSignal.timeout(TIMEOUT_MS),
       },
     );
     const json: any = await readJson(res);
-    return res.ok
-      ? { ok: true, providerMessageId: json?.message_uuid?.[0], raw: json }
-      : { ok: false, error: json?.error || `Plivo error ${res.status}`, raw: json };
-  } catch (err) {
-    return { ok: false, error: err instanceof Error ? err.message : "Network error" };
+    return res.ok ? accepted(json?.message_uuid?.[0]) : rejected("Plivo", res, json?.code);
+  } catch {
+    return unavailable();
   }
 }
 
@@ -152,6 +198,6 @@ export async function sendViaProvider(
     case "plivo":
       return sendPlivo(args);
     default:
-      return { ok: false, error: `Unknown SMS provider: ${provider}` };
+      return { ok: false, error: "SMS provider is not supported." };
   }
 }

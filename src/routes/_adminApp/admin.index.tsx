@@ -66,10 +66,12 @@ function MetricCard({ label, value, description, icon: Icon, to, search, tone }:
   );
 }
 
-function money(cents: number) {
-  return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(
-    (cents || 0) / 100,
-  );
+function money(cents: number, currency = "USD") {
+  try {
+    const format = new Intl.NumberFormat("en-US", { style: "currency", currency: currency.toUpperCase() });
+    const minorDigits = format.resolvedOptions().maximumFractionDigits ?? 2;
+    return format.format(cents / 10 ** minorDigits);
+  } catch { return "Unavailable"; }
 }
 
 function OperationsCenter() {
@@ -83,6 +85,8 @@ function OperationsCenter() {
   });
   const data = query.data;
   const t = data?.totals;
+  const available = (key: string) => !(data?.unavailable ?? []).includes(key);
+  const metric = (key: string, value: string | number) => available(key) ? value : "Unavailable";
 
   return (
     <div className="space-y-6">
@@ -118,8 +122,7 @@ function OperationsCenter() {
       ) : !t ? (
         <Card>
           <CardContent className="p-8 text-sm text-muted-foreground">
-            Loading platform operations… This now stops safely instead of hanging if one service is
-            unavailable.
+            Loading platform operations…
           </CardContent>
         </Card>
       ) : (
@@ -127,15 +130,14 @@ function OperationsCenter() {
           {data?.partial && (
             <Card className="border-amber-400">
               <CardContent className="p-3 text-sm">
-                Some service metrics were temporarily unavailable. The Operations Center loaded the
-                available data instead of remaining stuck.
+                Some service metrics are unavailable. Only verified values are shown. Refresh to retry.
               </CardContent>
             </Card>
           )}
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
             <MetricCard
               label="Businesses"
-              value={t.businesses}
+              value={metric("businesses", t.businesses)}
               description="All merchant companies"
               icon={Building2}
               to="/admin/businesses"
@@ -150,7 +152,7 @@ function OperationsCenter() {
             />
             <MetricCard
               label="Active merchants"
-              value={t.active}
+              value={metric("active", t.active)}
               description="Currently paying and active"
               icon={CheckCircle2}
               tone="text-emerald-600"
@@ -166,7 +168,7 @@ function OperationsCenter() {
             />
             <MetricCard
               label="Free trials"
-              value={t.trialing}
+              value={metric("trialing", t.trialing)}
               description="Merchants still in trial"
               icon={Clock3}
               tone="text-blue-600"
@@ -182,7 +184,7 @@ function OperationsCenter() {
             />
             <MetricCard
               label="Past due"
-              value={t.past_due}
+              value={metric("past_due", t.past_due)}
               description="Subscription payment attention"
               icon={AlertTriangle}
               tone="text-amber-600"
@@ -190,32 +192,32 @@ function OperationsCenter() {
               search={{ status: "past_due" }}
             />
             <MetricCard
-              label="New merchant sales"
-              value={t.conversions_30d}
-              description="First paid conversions in 30 days"
+              label="New live subscriptions"
+              value={metric("conversions_30d", t.conversions_30d)}
+              description="Recorded live subscription-create invoices in 30 days"
               icon={TrendingUp}
               tone="text-emerald-600"
-              to="/admin/sales"
+              to="/admin/payments"
             />
             <MetricCard
-              label="Merchant payments"
-              value={money(t.payment_volume_cents)}
-              description={`${t.payments_this_month} successful payments this month`}
+              label="Live USD payments"
+              value={metric("payment_volume_cents", money(t.payment_volume_cents))}
+              description={available("payments_this_month") ? `${t.payments_this_month} successful live USD payments this month` : "Payment count unavailable"}
               icon={CreditCard}
               to="/admin/payments"
             />
             <MetricCard
               label="POS registers"
-              value={t.registers}
-              description={`${t.offline_registers} currently offline`}
+              value={metric("registers", t.registers)}
+              description={available("offline_registers") ? `${t.offline_registers} currently offline` : "Offline count unavailable"}
               icon={Monitor}
               tone={t.offline_registers ? "text-amber-600" : "text-primary"}
               to="/admin/registers"
             />
             <MetricCard
               label="Open support cases"
-              value={t.open_cases}
-              description={`${t.urgent_cases} urgent cases`}
+              value={metric("open_cases", t.open_cases)}
+              description={available("urgent_cases") ? `${t.urgent_cases} urgent cases` : "Urgent count unavailable"}
               icon={LifeBuoy}
               tone={t.urgent_cases ? "text-red-600" : "text-primary"}
               to="/admin/support"
@@ -231,7 +233,7 @@ function OperationsCenter() {
             />
             <MetricCard
               label="Active live chats"
-              value={t.active_chats}
+              value={metric("active_chats", t.active_chats)}
               description="Remain visible until explicitly ended"
               icon={MessageSquare}
               to="/admin/communications"
@@ -250,7 +252,7 @@ function OperationsCenter() {
                 </Button>
               </CardHeader>
               <CardContent className="space-y-2">
-                {(data.recent_cases ?? []).length === 0 ? (
+                {!available("recent_cases") ? <p role="alert" className="text-sm text-muted-foreground">Recent cases could not be loaded.</p> : (data.recent_cases ?? []).length === 0 ? (
                   <div className="py-8 text-center text-sm text-muted-foreground">
                     No support cases.
                   </div>
@@ -295,7 +297,7 @@ function OperationsCenter() {
                 </Button>
               </CardHeader>
               <CardContent className="space-y-2">
-                {(data.recent_payments ?? []).length === 0 ? (
+                {!available("recent_payments") ? <p role="alert" className="text-sm text-muted-foreground">Recent payments could not be loaded.</p> : (data.recent_payments ?? []).length === 0 ? (
                   <div className="py-8 text-center text-sm text-muted-foreground">
                     No Stripe invoice payments recorded yet. New webhook payments will appear here.
                   </div>
@@ -314,7 +316,7 @@ function OperationsCenter() {
                         </div>
                       </div>
                       <div className="text-right">
-                        <div className="font-semibold">{money(payment.amount_paid_cents)}</div>
+                        <div className="font-semibold">{money(payment.amount_paid_cents, payment.currency ?? "USD")}</div>
                         <Badge variant={payment.status === "paid" ? "default" : "outline"}>
                           {payment.status}
                         </Badge>

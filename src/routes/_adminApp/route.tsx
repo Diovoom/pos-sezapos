@@ -54,18 +54,24 @@ import { PLATFORM_ROLES } from "@/lib/platform-roles";
 
 export const Route = createFileRoute("/_adminApp")({
   ssr: false,
+  pendingComponent: () => (
+    <div className="flex min-h-screen items-center justify-center bg-surface px-4 text-sm text-muted-foreground" role="status">
+      Checking session…
+    </div>
+  ),
+  pendingMinMs: 500,
   head: () => ({
     meta: [{ name: "robots", content: "noindex, nofollow" }, { title: "SEZA Admin" }],
   }),
   beforeLoad: async () => {
     const { data, error } = await supabase.auth.getUser();
-    if (error || !data.user) throw redirect({ to: "/admin/auth" });
+    if (error || !data.user) throw redirect({ to: "/admin/auth", reloadDocument: true, replace: true });
     const { data: roles, error: rolesErr } = await supabase
       .from("user_roles")
       .select("role")
       .eq("user_id", data.user.id);
+    if (rolesErr) throw new Error("Admin permissions could not be verified. Refresh and try again.");
     const isPlatform =
-      !rolesErr &&
       (roles ?? []).some((r) => (PLATFORM_ROLES as readonly string[]).includes(r.role as string));
     if (!isPlatform) {
       await logAudit({
@@ -74,10 +80,19 @@ export const Route = createFileRoute("/_adminApp")({
         details: { path: "/admin", reason: "not_platform_staff" },
       }).catch(() => {});
       await supabase.auth.signOut();
-      throw redirect({ to: "/admin/auth" });
+      throw redirect({ to: "/admin/auth", reloadDocument: true, replace: true });
     }
     return { user: data.user };
   },
+  errorComponent: () => (
+    <div className="flex min-h-screen items-center justify-center bg-surface px-4">
+      <div className="max-w-sm space-y-3 rounded-lg border bg-background p-5">
+        <h1 className="font-semibold">Admin access could not be verified</h1>
+        <p className="text-sm text-muted-foreground">A connection problem can prevent SEZA from checking your permissions. No protected content has been loaded.</p>
+        <Button onClick={() => window.location.reload()}>Retry</Button>
+      </div>
+    </div>
+  ),
   component: AdminRoute,
 });
 
@@ -167,7 +182,8 @@ function AdminLayout() {
   const navigate = useNavigate();
   const qc = useQueryClient();
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { data: perms } = useAdminPermissions();
+  const permissionsQuery = useAdminPermissions();
+  const perms = permissionsQuery.data;
 
   const search = useServerFn(adminGlobalSearch);
   const getSession = useServerFn(adminMyActiveSupportSession);
@@ -308,9 +324,15 @@ function AdminLayout() {
           </div>
         </div>
         <nav className="flex-1 p-2 space-y-1 overflow-y-auto">
+          {permissionsQuery.isError ? (
+            <div role="alert" className="space-y-2 rounded-md border p-2 text-xs text-muted-foreground">
+              <p>Could not load navigation permissions.</p>
+              <Button size="sm" variant="outline" onClick={() => permissionsQuery.refetch()}>Retry</Button>
+            </div>
+          ) : !perms ? <p role="status" className="p-2 text-xs text-muted-foreground">Checking access…</p> : null}
           {NAV.filter((item) => {
             if (item.founderOnly && !perms?.isFounder) return false;
-            return !item.permission || !perms || perms.has(item.permission);
+            return !item.permission || (!permissionsQuery.isError && Boolean(perms?.has(item.permission)));
           }).map((item) => {
             const active = item.exact
               ? pathname === item.to
@@ -364,7 +386,7 @@ function AdminLayout() {
           <div className="flex-1 max-w-2xl relative">
             <Search className="absolute left-2 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
             <Input
-              placeholder="Search businesses, owners, devices or IDs"
+              placeholder="Search businesses, owners, registers, cases or IDs"
               className="pl-8"
               value={q}
               onChange={(e) => {
@@ -378,10 +400,16 @@ function AdminLayout() {
                 {searchQuery.isFetching && (
                   <div className="p-3 text-sm text-muted-foreground">Searching…</div>
                 )}
-                {!searchQuery.isFetching && (searchQuery.data?.results?.length ?? 0) === 0 && (
+                {searchQuery.isError && (
+                  <div role="alert" className="space-y-2 p-3 text-sm text-muted-foreground">
+                    Search is temporarily unavailable.
+                    <Button variant="outline" size="sm" onClick={() => searchQuery.refetch()}>Retry</Button>
+                  </div>
+                )}
+                {!searchQuery.isError && !searchQuery.isFetching && (searchQuery.data?.results?.length ?? 0) === 0 && (
                   <div className="p-3 text-sm text-muted-foreground">No results.</div>
                 )}
-                {(searchQuery.data?.results ?? []).map((r: any) => (
+                {(!searchQuery.isError ? searchQuery.data?.results ?? [] : []).map((r: any) => (
                   <button
                     key={`${r.kind}-${r.id}`}
                     className="w-full text-left px-3 py-2 hover:bg-accent border-b last:border-b-0 block"

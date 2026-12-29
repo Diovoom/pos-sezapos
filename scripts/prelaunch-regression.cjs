@@ -119,13 +119,63 @@ test('suppressed email response never becomes a sent receipt', async () => {
 function route(file, mocks) { return load(file, {'@tanstack/react-router':{createFileRoute:()=>config=>config},...mocks}).Route.server.handlers.POST; }
 function chain(result) { const q=new Proxy({}, {get:(_,k)=>k==='then'?(resolve,reject)=>Promise.resolve(result()).then(resolve,reject):()=>q});return q; }
 function smsHarness(options={}) {
-  let sends=0;const filters=[];
-  const admin={auth:{getUser:async()=>({data:{user:{id:'employee'}}})},from(table){
-    const q=chain(()=>table==='profiles'?{data:{store_id:'A',status:options.status??'active'}}:table==='user_roles'?{data:[{role:options.role??'owner'}]}:table==='sales'?{data:options.sale===false?null:{id:'sale'}}:table==='sms_settings'?{data:{provider:'fixture',enabled:true,credentials:{}}}:{data:null});
-    return new Proxy(q,{get:(target,k)=>k==='eq'?(key,value)=>{filters.push([table,key,value]);return target;}:target[k]});
+  let sends=0;const filters=[], logs=new Map(), bodies=[], budgets=new Map();
+  const saleId='00000000-0000-4000-8000-000000000001';
+  const configApi=load('src/lib/sms/platform-config.server.ts');
+  const admin={auth:{getUser:async()=>({data:{user:{id:'employee'}}})},rpc:async(name,args)=>{
+    assert.equal(name,'consume_api_rate_limit');assert.equal(args.p_limit,3);assert.equal(args.p_window_seconds,86400);
+    if(options.budgetError)return{error:{code:'42501'}};
+    const count=budgets.get(args.p_key_hash)??0;
+    if(count>=3)return {data:[{allowed:false}]};
+    budgets.set(args.p_key_hash,count+1);return {data:[{allowed:true}]};
+  },from(table){
+    const conditions=[], state={op:'read',value:null};
+    const query={
+      select:()=>query, limit:()=>query, single:()=>query, maybeSingle:()=>query,
+      eq:(key,value)=>{filters.push([table,key,value]);conditions.push([key,value]);return query},
+      insert:value=>{state.op='insert';state.value=value;return query},
+      update:value=>{state.op='update';state.value=value;return query},
+      then(resolve,reject){
+        const result=()=>{
+          switch(table){
+            case 'profiles': return {data:{store_id:'A',status:options.status??'active'}};
+            case 'user_roles': return {data:[{role:options.role??'owner'}]};
+            case 'sales': return {data:options.sale===false?null:{id:saleId,status:options.saleStatus??'completed',receipt_number:17,total:10,final_amount_charged:11,payment_method:'cash',created_at:'2026-01-01T12:00:00Z'}};
+            case 'stores': return {data:{name:'Fixture Store',currency:'USD'}};
+            case 'platform_sms_settings':return options.configError?{error:{code:'42501'}}:{data:options.platform??null};
+            case 'sms_settings':return {data:options.legacy===false?null:{provider:'twilio',enabled:true,credentials:{}}};
+            case 'sms_send_log': {
+              const row=[...logs.values()].find(r=>conditions.every(([k,v])=>r[k]===v));
+              if(state.op==='insert'){
+                if(options.claimError)return{error:{code:'42501'}};
+                if(logs.has(state.value.idempotency_key))return{error:{code:'23505'}};
+                const next={...state.value,id:'log-'+(logs.size+1)};
+                logs.set(next.idempotency_key,next);return{data:{id:next.id}};
+              }
+              if(state.op==='update'){
+                if(!row || options.failFinalize&&state.value.status!=='pending')return{data:null,error:options.failFinalize?{code:'42501'}:null};
+                const next={...row,...state.value};logs.set(next.idempotency_key,next);return{data:{id:next.id}};
+              }
+              return {data:row??null};
+            }
+            default: return {data:null};
+          }
+        };
+        return Promise.resolve().then(result).then(resolve,reject);
+      },
+    };
+    return query;
   }};
-  const post=route('src/routes/api/sms/send.ts',{'@supabase/supabase-js':{createClient:()=>admin},'@/lib/sms/providers.server':{sendViaProvider:async()=>{sends++;return{ok:true,providerMessageId:'sent'};}},'@/lib/errors/user-facing':{userFacingError:()=> 'safe'},'@/lib/security/api-security.server':{guardApiRequest:async()=>null},'@/lib/security/rate-limit.server':{consumeRateLimit:async()=>({allowed:true})},'@/lib/billing/plan-entitlements.server':{assertStoreFeature:async()=>({})}});
-  return {send:body=>post({request:new Request('https://fixture.invalid/api/sms/send',{method:'POST',headers:{authorization:'Bearer fixture'},body:JSON.stringify(body)})}),sends:()=>sends,filters};
+  const post=route('src/routes/api/sms/send.ts',{
+    '@/integrations/supabase/client.server':{supabaseAdmin:admin},
+    '@/lib/sms/platform-config.server':configApi,
+    '@/lib/sms/providers.server':{sendViaProvider:async(_provider,args)=>{sends++;bodies.push(args.body);return options.result??{ok:true,providerMessageId:'sent'};}},
+    '@/lib/errors/user-facing':{userFacingError:(_error,fallback)=>fallback},
+    '@/lib/security/api-security.server':{guardApiRequest:async()=>null},
+    '@/lib/security/rate-limit.server':{consumeRateLimit:async()=>({allowed:true})},
+    '@/lib/billing/plan-entitlements.server':{assertStoreFeature:async()=>({})}
+  });
+  return {send:body=>post({request:new Request('https://fixture.invalid/api/sms/send',{method:'POST',headers:{authorization:'Bearer fixture'},body:JSON.stringify(body)})}),sends:()=>sends,filters,logs,bodies};
 }
 const smsBody={to:'+15555550123',body:'Fixture receipt',saleId:'00000000-0000-4000-8000-000000000001'};
 for(const status of ['disabled','removed','suspended'])test(`SMS rejects ${status} employee before provider call`,async()=>{const h=smsHarness({status});assert.equal((await h.send(smsBody)).status,403);assert.equal(h.sends(),0);});
@@ -133,10 +183,52 @@ test('SMS rejects missing or foreign sale and cashier configuration tests',async
   const foreign=smsHarness({sale:false});assert.equal((await foreign.send(smsBody)).status,404);assert.equal(foreign.sends(),0);
   const missing=smsHarness();assert.equal((await missing.send({...smsBody,saleId:null})).status,400);
   const cashier=smsHarness({role:'cashier'});assert.equal((await cashier.send({...smsBody,test:true})).status,403);assert.equal(cashier.sends(),0);
+  const pending=smsHarness({saleStatus:'pending'});assert.equal((await pending.send(smsBody)).status,409);assert.equal(pending.sends(),0);
 });
-test('authorized SMS receipt and owner configuration test still reach provider',async()=>{
-  const h=smsHarness();assert.equal((await h.send(smsBody)).status,200);assert.equal(h.sends(),1);
+test('authorized SMS receipt and owner configuration test still reach provider and use trusted content',async()=>{
+  const h=smsHarness();
+  const first=await h.send({...smsBody,body:'Arbitrary text https://evil.invalid'});
+  assert.equal(first.status,200);assert.equal((await first.json()).deliveryStatus,'accepted');assert.equal(h.sends(),1);
+  assert.match(h.bodies[0],/Fixture Store/);assert.match(h.bodies[0],/Total Paid: \$11.00/);
+  assert.match(h.bodies[0],/https:\/\/sezapos.com\/r\//);assert.doesNotMatch(h.bodies[0],/evil.invalid/);
   assert.equal((await h.send({...smsBody,saleId:null,test:true})).status,200);assert.equal(h.sends(),2);
+  assert.equal(h.bodies[1],"SEZA POS: This is a test text from your store's SMS settings.");
+});
+test('SMS claims the log before dispatch and concurrent or changed caller keys cannot duplicate the same receipt',async()=>{
+  const h=smsHarness();
+  const responses=await Promise.all([h.send({...smsBody,idempotencyKey:'x'}),h.send({...smsBody,idempotencyKey:'y'})]);
+  assert.ok(responses.some(r=>r.status===200));assert.ok(responses.every(r=>[200,409].includes(r.status)));
+  assert.equal(h.sends(),1);
+  const retry=await h.send({...smsBody,idempotencyKey:'z'});
+  assert.equal(retry.status,200);assert.equal((await retry.json()).alreadySent,true);assert.equal(h.sends(),1);
+});
+test('SMS blocks dispatch when log reservation fails or provider settings are unavailable',async()=>{
+  for(const options of [{claimError:true},{configError:true},{legacy:false},{platform:{enabled:false}}]){
+    const h=smsHarness(options);assert.equal((await h.send(smsBody)).status,503);assert.equal(h.sends(),0);
+  }
+});
+test('SMS refuses retry after unknown delivery or failed acknowledgment persistence',async()=>{
+  for(const options of [{result:{ok:false,error:'ambiguous',deliveryUnknown:true}},{failFinalize:true}]){
+    const h=smsHarness(options);
+    assert.equal((await h.send(smsBody)).status,409);assert.equal((await h.send(smsBody)).status,409);
+    assert.equal(h.sends(),1);
+  }
+});
+test('SMS permits retry only after a definitive provider rejection',async()=>{
+  const options={result:{ok:false,error:'Rejected'}};
+  const h=smsHarness(options);
+  assert.equal((await h.send(smsBody)).status,502);
+  options.result={ok:true,providerMessageId:'retry'};
+  const result=await h.send(smsBody);assert.equal(result.status,200);assert.equal(h.sends(),2);
+});
+test('receipt and store test SMS budgets are durable and fail closed without blocking accepted replays',async()=>{
+ const h=smsHarness();
+ for (let i=1;i<=3;i++) assert.equal((await h.send({...smsBody,to:'+1202555012'+i})).status,200);
+ assert.equal((await h.send({...smsBody,to:'+12025550124'})).status,429);
+ assert.equal((await h.send({...smsBody,to:'+12025550121'})).status,200);assert.equal(h.sends(),3);
+ for(let i=0;i<3;i++)assert.equal((await h.send({...smsBody,test:true,saleId:null,idempotencyKey:'t'+i})).status,200);
+ assert.equal((await h.send({...smsBody,test:true,saleId:null,idempotencyKey:'t4'})).status,429);assert.equal(h.sends(),6);
+ const blocked=smsHarness({budgetError:true});assert.equal((await blocked.send(smsBody)).status,503);assert.equal(blocked.sends(),0);
 });
 function pairingHarness(error) {
   const writes=[],rpc=[]; const admin={from(table){return chain(()=>{

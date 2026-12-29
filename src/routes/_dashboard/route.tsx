@@ -35,11 +35,17 @@ import { subscribeOwnerWebUpdates } from "@/lib/web/owner-live";
 // Employees use the paired Android POS app instead of the website.
 export const Route = createFileRoute("/_dashboard")({
   ssr: false,
+  pendingComponent: () => (
+    <div className="flex min-h-screen items-center justify-center bg-surface px-4 text-sm text-muted-foreground" role="status">
+      Checking session…
+    </div>
+  ),
+  pendingMinMs: 500,
   head: () => ({ meta: [{ name: "robots", content: "noindex, nofollow" }] }),
   beforeLoad: async () => {
     if (typeof window !== "undefined") rememberReaderSetupReturn(window.location.search);
     const { data, error } = await supabase.auth.getUser();
-    if (error || !data.user) throw redirect({ to: "/auth" });
+    if (error || !data.user) throw redirect({ to: "/auth", reloadDocument: true, replace: true });
 
     const normalizedEmail = (data.user.email ?? "").trim().toLowerCase();
     const loginIntent = getOwnerLoginIntent();
@@ -55,7 +61,7 @@ export const Route = createFileRoute("/_dashboard")({
       await supabase.auth.signOut({ scope: "local" } as any).catch(() => undefined);
       clearOwnerSessionIdentity();
       clearOwnerLoginIntent();
-      throw redirect({ to: "/auth" });
+      throw redirect({ to: "/auth", reloadDocument: true, replace: true });
     }
     if (!hasOwnerSessionIdentity()) rememberOwnerSessionIdentity(data.user);
     clearOwnerLoginIntent();
@@ -94,13 +100,13 @@ export const Route = createFileRoute("/_dashboard")({
       if (!ownsProfileStore) {
         await supabase.auth.signOut();
         clearOwnerSessionIdentity();
-        throw redirect({ to: "/auth" });
+        throw redirect({ to: "/auth", reloadDocument: true, replace: true });
       }
     } catch (routeError) {
       if ((routeError as any)?.isRedirect) throw routeError;
       await supabase.auth.signOut();
       clearOwnerSessionIdentity();
-      throw redirect({ to: "/auth" });
+      throw redirect({ to: "/auth", reloadDocument: true, replace: true });
     }
 
     return { user: data.user };

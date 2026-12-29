@@ -140,6 +140,19 @@ async function updateSupportTicketCompat(
   throw new Error("Support case update could not be applied to the current database schema");
 }
 
+// A stale tab must not overwrite a claim or a lifecycle transition made by
+// another admin. Read markers deliberately are not part of this predicate.
+async function updateSupportCaseState(admin: any, ticket: any, patch: Record<string, unknown>) {
+  let query = admin.from("support_tickets").update(patch)
+    .eq("id", ticket.id).eq("status", ticket.status);
+  query = ticket.assigned_admin_id
+    ? query.eq("assigned_admin_id", ticket.assigned_admin_id)
+    : query.is("assigned_admin_id", null);
+  const { data, error } = await query.select("id").maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data) throw new Error("This case changed in another window. Refresh before continuing.");
+}
+
 async function readPlatformSettingsAuditFallback(supabaseAdmin: any) {
   const { data, error } = await supabaseAdmin
     .from("audit_log")
@@ -251,7 +264,7 @@ async function companyStaffRows(supabaseAdmin: any) {
         .from("profiles")
         .select("id, full_name, email, phone, avatar_url, status, created_at")
         .in("id", userIds),
-      { data: [], error: null } as any,
+      { data: [], error: { message: "Company staff data unavailable" } } as any,
     ),
     readOptionalStaffProfiles(supabaseAdmin, userIds),
     withTimeout(
@@ -260,7 +273,7 @@ async function companyStaffRows(supabaseAdmin: any) {
         .select("assigned_admin_id")
         .in("assigned_admin_id", userIds)
         .not("status", "in", "(resolved,closed)"),
-      { data: [], error: null } as any,
+      { data: [], error: { message: "Company staff data unavailable" } } as any,
     ),
     withTimeout(
       supabaseAdmin
@@ -269,10 +282,11 @@ async function companyStaffRows(supabaseAdmin: any) {
         .in("actor_id", userIds)
         .order("created_at", { ascending: false })
         .limit(500),
-      { data: [], error: null } as any,
+      { data: [], error: { message: "Company staff data unavailable" } } as any,
     ),
   ]);
 
+  if (profilesResult.error || activeCasesResult.error || auditsResult.error) throw new Error("Could not load current company staff details. Try again.");
   const profiles = [...(profilesResult.data ?? [])];
   const existingIds = new Set(profiles.map((profile: any) => profile.id));
   const missingIds = userIds.filter((id) => !existingIds.has(id));
@@ -280,7 +294,10 @@ async function companyStaffRows(supabaseAdmin: any) {
     const recovered = await Promise.all(
       missingIds.map(async (id) => {
         try {
-          return await ensureAdminProfile(supabaseAdmin, id);
+          const result = await supabaseAdmin.auth.admin.getUserById(id);
+          const user = result.data?.user;
+          if (result.error || !user) return null;
+          return { id, email: user.email, full_name: user.user_metadata?.full_name ?? user.email, status: "unknown" };
         } catch {
           return null;
         }
@@ -319,7 +336,7 @@ async function companyStaffRows(supabaseAdmin: any) {
         full_name: profile.full_name || profile.email || (founder ? "Dave Marcelin" : "SEZA Staff"),
         email: profile.email ?? null,
         avatar_url: profile.avatar_url ?? null,
-        account_status: profile.status ?? "active",
+        account_status: profile.status ?? "unknown",
         title: founder ? "Founder & CEO" : (meta.title ?? null),
         department: founder ? "Executive" : (meta.department ?? "Operations"),
         employment_status: founder ? "active" : (meta.employment_status ?? "active"),
@@ -339,21 +356,22 @@ async function companyStaffRows(supabaseAdmin: any) {
 }
 
 async function loadTrialConversionRows(supabaseAdmin: any) {
-  const { data: payments, error } = await (supabaseAdmin.from as any)("merchant_billing_payments")
-    .select("*")
+  const { data: payments, error, count } = await (supabaseAdmin.from as any)("merchant_billing_payments")
+    .select("*", { count: "exact" })
     .in("status", ["paid", "succeeded"])
     .gt("amount_paid_cents", 0)
     .not("stripe_subscription_id", "is", null)
     .order("occurred_at", { ascending: true })
     .limit(10000);
   if (error) throw new Error(error.message);
+  if (typeof count !== "number" || count > (payments ?? []).length) throw new Error("Conversion history is incomplete. No partial revenue total was reported.");
 
   const paymentStoreIds = Array.from(
     new Set((payments ?? []).map((payment: any) => payment.store_id).filter(Boolean)),
   );
   if (!paymentStoreIds.length) return [];
 
-  const [{ data: stores }, { data: subscriptions }] = await Promise.all([
+  const [{ data: stores, error: storeError }, { data: subscriptions, error: subscriptionError }] = await Promise.all([
     supabaseAdmin
       .from("stores")
       .select("id,name,email,plan_tier,plan_status,trial_ends_at,created_at")
@@ -367,11 +385,13 @@ async function loadTrialConversionRows(supabaseAdmin: any) {
       .order("created_at", { ascending: false }),
   ]);
 
+  if (storeError || subscriptionError) throw new Error("Could not load conversion merchant details.");
   const storeMap = new Map((stores ?? []).map((store: any) => [store.id, store]));
   const subscriptionMap = new Map<string, any>();
   for (const subscription of subscriptions ?? []) {
-    if (subscription.store_id && !subscriptionMap.has(subscription.store_id)) {
-      subscriptionMap.set(subscription.store_id, subscription);
+    const key = `${subscription.store_id}:${subscription.environment}`;
+    if (subscription.store_id && !subscriptionMap.has(key)) {
+      subscriptionMap.set(key, subscription);
     }
   }
 
@@ -380,19 +400,20 @@ async function loadTrialConversionRows(supabaseAdmin: any) {
   const firstQualifiedPayment = new Map<string, any>();
   for (const payment of payments ?? []) {
     const storeId = payment.store_id as string | null;
-    if (!storeId || firstQualifiedPayment.has(storeId)) continue;
+    const key = `${storeId}:${payment.environment}`;
+    if (!storeId || firstQualifiedPayment.has(key)) continue;
     const store: any = storeMap.get(storeId);
     if (!store?.trial_ends_at) continue;
     const paidAt = payment.paid_at ?? payment.occurred_at;
     if (!paidAt) continue;
     if (new Date(paidAt).getTime() < new Date(store.trial_ends_at).getTime()) continue;
-    firstQualifiedPayment.set(storeId, payment);
+    firstQualifiedPayment.set(key, payment);
   }
 
-  return Array.from(firstQualifiedPayment.entries()).map(([storeId, payment]) => ({
-    store_id: storeId,
-    store: storeMap.get(storeId) ?? null,
-    subscription: subscriptionMap.get(storeId) ?? null,
+  return Array.from(firstQualifiedPayment.entries()).map(([key, payment]) => ({
+    store_id: payment.store_id,
+    store: storeMap.get(payment.store_id) ?? null,
+    subscription: subscriptionMap.get(key) ?? null,
     first_payment: payment,
     converted_at: payment.paid_at ?? payment.occurred_at,
     amount_cents: Number(payment.amount_paid_cents ?? 0),
@@ -412,8 +433,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
     const thirtyDaysAgo = new Date(Date.now() - 30 * 86400_000).toISOString();
 
     const safe = <T>(promise: PromiseLike<T>, fallback: T) => withTimeout(promise, fallback, 8000);
-    const emptyCount = { count: 0, data: [], error: null } as any;
-    const emptyRows = { data: [], error: null } as any;
+    const emptyCount = { count: null, data: [], error: { message: "Metric unavailable" } } as any;
+    const emptyRows = { data: [], error: { message: "Metric unavailable" } } as any;
 
     const [
       businesses,
@@ -492,6 +513,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
       safe(
         (supabaseAdmin.from as any)("merchant_billing_payments")
           .select("amount_paid_cents,status", { count: "exact" })
+          .eq("environment", "live")
+          .eq("currency", "usd")
           .in("status", ["paid", "succeeded"])
           .gte("occurred_at", monthStart.toISOString())
           .limit(1000),
@@ -499,7 +522,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
       ),
       safe(
         (supabaseAdmin.from as any)("merchant_billing_payments")
-          .select("store_id")
+          .select("store_id", { count: "exact" })
+          .eq("environment", "live")
           .in("status", ["paid", "succeeded"])
           .eq("billing_reason", "subscription_create")
           .gte("occurred_at", thirtyDaysAgo)
@@ -525,7 +549,22 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
       ),
     ]);
 
+    const unavailable: string[] = [];
+    const requiredCounts: Record<string, any> = {
+      businesses, active, trialing: trials, past_due: pastDue, registers,
+      offline_registers: offlineRegisters, open_cases: openCases, urgent_cases: urgentCases, active_chats: activeChats,
+      payments_this_month: paidThisMonth,
+    };
+    for (const [key, result] of Object.entries(requiredCounts)) {
+      if (result.error || typeof result.count !== "number") unavailable.push(key);
+    }
     const paidRows = paidThisMonth.data ?? [];
+    if (paidThisMonth.error || typeof paidThisMonth.count !== "number" || paidThisMonth.count > paidRows.length)
+      unavailable.push("payment_volume_cents");
+    if (conversions.error || typeof conversions.count !== "number" || conversions.count > (conversions.data ?? []).length)
+      unavailable.push("conversions_30d");
+    if (recentCases.error) unavailable.push("recent_cases");
+    if (recentPayments.error) unavailable.push("recent_payments");
     const paymentVolumeCents = paidRows.reduce(
       (sum: number, row: any) => sum + Number(row.amount_paid_cents ?? 0),
       0,
@@ -547,6 +586,7 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
         supabaseAdmin.from("stores").select("id,name").in("id", storeIds),
         emptyRows,
       );
+      if (storesResult.error) unavailable.push("store_names");
       for (const store of storesResult.data ?? []) storeMap.set(store.id, store.name);
     }
 
@@ -576,9 +616,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
         ...row,
         store_name: storeMap.get(row.store_id) ?? null,
       })),
-      partial: [businesses, active, trials, pastDue, registers, openCases].some(
-        (result: any) => result.error,
-      ),
+      unavailable,
+      partial: unavailable.length > 0,
       generated_at: new Date().toISOString(),
     };
   });
@@ -622,6 +661,10 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: existing, error: lookupError } = await supabaseAdmin
+      .from("profiles").select("id").eq("email", email).maybeSingle();
+    if (lookupError) throw new Error("Could not verify whether this email already has an account.");
+    if (existing) throw new Error("This email already has a SEZA or merchant account. Use a new company staff email.");
     const { data: invite, error } = await supabaseAdmin.auth.admin.inviteUserByEmail(email, {
       data: { full_name: fullName, platform_staff: true, seza_company_staff: true },
       redirectTo: `${process.env.APP_URL ?? "https://admin.sezapos.com"}/admin/auth`,
@@ -630,7 +673,13 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     const userId = invite.user?.id;
     if (!userId) throw new Error("Invite did not return a user");
 
-    await supabaseAdmin.from("profiles").upsert(
+    const [previousRoles, invitedProfile] = await Promise.all([
+      supabaseAdmin.from("user_roles").select("role,store_id").eq("user_id", userId),
+      supabaseAdmin.from("profiles").select("store_id").eq("id", userId).maybeSingle(),
+    ]);
+    if (previousRoles.error || invitedProfile.error || invitedProfile.data?.store_id != null || (previousRoles.data ?? []).length > 0)
+      throw new Error("Invitation created, but account role setup needs review. Existing roles and merchant profiles were not changed.");
+    const profileSave = await supabaseAdmin.from("profiles").upsert(
       {
         id: userId,
         email,
@@ -640,11 +689,7 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
       { onConflict: "id" },
     );
 
-    await supabaseAdmin
-      .from("user_roles")
-      .delete()
-      .eq("user_id", userId)
-      .in("role", COMPANY_ROLES as unknown as any);
+    if (profileSave.error) throw new Error("Invitation created, but profile setup failed. Check staff access before retrying.");
     const { error: roleError } = await supabaseAdmin.from("user_roles").insert({
       user_id: userId,
       role: role as any,
@@ -652,12 +697,14 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     });
     if (roleError) throw new Error(roleError.message);
 
-    await upsertOptionalStaffProfile(supabaseAdmin, {
+    const staffSaved = await upsertOptionalStaffProfile(supabaseAdmin, {
       user_id: userId,
       title: cleanText(data.title, 160) || null,
       department: cleanText(data.department, 120) || "Operations",
       employment_status: "invited",
     });
+
+    if (!staffSaved) throw new Error("Invitation created but staff metadata was not saved. Refresh before retrying.");
 
     await audit(supabaseAdmin, context, identity, {
       action: "admin.staff.invite",
@@ -667,6 +714,19 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     });
     return { ok: true };
   });
+
+async function verifiedCompanyStaffTarget(admin: any, userId: string) {
+  const [{ data: profile, error: profileError }, { data: roles, error: roleError }] = await Promise.all([
+    admin.from("profiles").select("id,email,full_name,phone,store_id,status").eq("id", userId).maybeSingle(),
+    admin.from("user_roles").select("role,store_id").eq("user_id", userId),
+  ]);
+  if (profileError || roleError) throw new Error("Could not verify target staff identity.");
+  const platform = (roles ?? []).filter((row: any) => (COMPANY_ROLES as readonly string[]).includes(row.role) && row.store_id == null);
+  if (!profile || profile.store_id != null || !platform.length || platform.length !== (roles ?? []).length) {
+    throw new Error("Only a verified SEZA company staff account can be managed here.");
+  }
+  return { profile, platformRoles: platform.map((row: any) => String(row.role)) as string[] };
+}
 
 export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
@@ -687,8 +747,19 @@ export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
     const reason = requireReason(data.reason);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const target = await ensureAdminProfile(supabaseAdmin, data.userId);
+    const { profile: target, platformRoles } = await verifiedCompanyStaffTarget(supabaseAdmin, data.userId);
     const isFounder = String(target.email ?? "").toLowerCase() === FOUNDER_EMAIL;
+    if (data.employmentStatus !== undefined && data.employmentStatus !== "active" && data.employmentStatus !== "invited") {
+      throw new Error("Use Deactivate staff to revoke access. Changing a label cannot deactivate an account.");
+    }
+    if (isFounder && data.employmentStatus !== undefined && data.employmentStatus !== "active")
+      throw new Error("The founder account cannot be deactivated");
+    if (data.role !== undefined) {
+      if (isFounder || !(COMPANY_ROLES as readonly string[]).includes(data.role) || data.role === "super_admin")
+        throw new Error("Choose a valid non-founder staff role.");
+      if (platformRoles.length !== 1) throw new Error("Staff role conflict. Resolve the existing roles before changing access.");
+    }
+
 
     const profilePatch: Record<string, unknown> = {};
     if (data.fullName !== undefined)
@@ -716,11 +787,11 @@ export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
     }
     if (data.phone !== undefined) staffPatch.phone = cleanText(data.phone, 80) || null;
     if (Object.keys(staffPatch).length) {
-      await upsertOptionalStaffProfile(supabaseAdmin, { user_id: data.userId, ...staffPatch });
+      const staffSaved = await upsertOptionalStaffProfile(supabaseAdmin, { user_id: data.userId, ...staffPatch });
+      if (!staffSaved) throw new Error("Staff metadata was not saved. Refresh before retrying.");
       if (data.employmentStatus === "active" && !isFounder) {
-        await supabaseAdmin.auth.admin
-          .updateUserById(data.userId, { ban_duration: "none" })
-          .catch(() => undefined);
+        const activation = await supabaseAdmin.auth.admin.updateUserById(data.userId, { ban_duration: "none" });
+        if (activation.error) throw new Error("Staff details saved but account activation failed. Refresh before retrying.");
       }
     }
 
@@ -732,17 +803,14 @@ export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
       ) {
         throw new Error("Choose a valid staff role");
       }
-      await supabaseAdmin
-        .from("user_roles")
-        .delete()
-        .eq("user_id", data.userId)
-        .in("role", COMPANY_ROLES as unknown as any);
-      const { error } = await supabaseAdmin.from("user_roles").insert({
-        user_id: data.userId,
-        role: data.role as any,
-        store_id: null,
-      });
-      if (error) throw new Error(error.message);
+      if (platformRoles[0] !== data.role) {
+        const changed = await supabaseAdmin.from("user_roles")
+          .update({ role: data.role as any })
+          .eq("user_id", data.userId).eq("role", platformRoles[0] as any).is("store_id", null)
+          .select("role");
+        if (changed.error || changed.data?.length !== 1)
+          throw new Error("Role was not confirmed. Refresh staff access before retrying.");
+      }
     }
 
     await audit(supabaseAdmin, context, identity, {
@@ -761,7 +829,7 @@ export const adminDeactivateCompanyStaff = createServerFn({ method: "POST" })
     const identity = await ensureFounder(context);
     const reason = requireReason(data.reason);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const target = await ensureAdminProfile(supabaseAdmin, data.userId);
+    const { profile: target } = await verifiedCompanyStaffTarget(supabaseAdmin, data.userId);
     if (
       String(target.email ?? "").toLowerCase() === FOUNDER_EMAIL ||
       data.userId === context.userId
@@ -769,18 +837,18 @@ export const adminDeactivateCompanyStaff = createServerFn({ method: "POST" })
       throw new Error("The founder account cannot be deactivated");
     }
 
-    await supabaseAdmin
+    const revoked = await supabaseAdmin
       .from("user_roles")
       .delete()
       .eq("user_id", data.userId)
-      .in("role", COMPANY_ROLES as unknown as any);
-    await upsertOptionalStaffProfile(supabaseAdmin, {
+      .in("role", COMPANY_ROLES as unknown as any).is("store_id", null);
+    if (revoked.error) throw new Error("Staff access was not revoked. No account ban was attempted.");
+    const staffSaved = await upsertOptionalStaffProfile(supabaseAdmin, {
       user_id: data.userId,
       employment_status: "inactive",
     });
-    await supabaseAdmin.auth.admin
-      .updateUserById(data.userId, { ban_duration: "876000h" })
-      .catch(() => undefined);
+    const banned = await supabaseAdmin.auth.admin.updateUserById(data.userId, { ban_duration: "876000h" });
+    if (!staffSaved || banned.error) throw new Error("Platform roles were revoked, but the full deactivation could not be verified. Refresh staff access and review the account.");
 
     await audit(supabaseAdmin, context, identity, {
       action: "admin.staff.deactivate",
@@ -798,6 +866,14 @@ export const adminGetPlatformSettings = createServerFn({ method: "GET" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const profile = await ensureAdminProfile(supabaseAdmin, context.userId);
     const staff = await readOptionalStaffProfile(supabaseAdmin, context.userId);
+    const { data: authIdentity } = await context.supabase.auth.getUser();
+    const authPhone = authIdentity?.user?.phone;
+    const verifiedAlertPhone = authIdentity?.user?.phone_confirmed_at && authPhone
+      ? (authPhone.startsWith("+") ? authPhone : `+${authPhone}`) : null;
+    const deliveryResult = await (supabaseAdmin.from as any)("admin_notification_deliveries")
+      .select("channel,event_kind,status,created_at")
+      .eq("recipient_id", context.userId).order("created_at", { ascending: false }).limit(5);
+    const deliveriesReady = !deliveryResult.error;
     const settingsResult = await (supabaseAdmin.from as any)("platform_settings")
       .select("*")
       .eq("id", "global")
@@ -833,6 +909,12 @@ export const adminGetPlatformSettings = createServerFn({ method: "GET" })
       roles: identity.roles,
       is_founder: isFounder,
       schema_ready: Boolean(staff) && (!settingsResult.error || Boolean(auditFallback)),
+      alerts: {
+        available: deliveriesReady,
+        sms_phone_verified: Boolean(verifiedAlertPhone),
+        sms_phone_matches: Boolean(verifiedAlertPhone && (staff?.phone ?? profile?.phone) === verifiedAlertPhone),
+        recent: deliveriesReady ? deliveryResult.data ?? [] : [],
+      },
     };
   });
 
@@ -909,25 +991,24 @@ export const adminListMerchantBillingPayments = createServerFn({ method: "POST" 
     const from = (page - 1) * pageSize;
     const to = from + pageSize - 1;
 
-    let query = (supabaseAdmin.from as any)("merchant_billing_payments")
-      .select("*", { count: "exact" })
-      .order("occurred_at", { ascending: false })
-      .range(from, to);
-    if (data.status && data.status !== "all") query = query.eq("status", data.status);
-    if (data.environment && data.environment !== "all")
-      query = query.eq("environment", data.environment);
-    if (cleanText(data.search, 100)) {
-      const term = cleanText(data.search, 100).replace(/[%,()]/g, "");
-      query = query.or(
-        `stripe_invoice_id.ilike.%${term}%,stripe_customer_id.ilike.%${term}%,stripe_subscription_id.ilike.%${term}%`,
-      );
-    }
-
-    const [{ data: rows, count, error }, { data: summary }] = await Promise.all([
+    const filter = (query: any) => {
+      if (data.status && data.status !== "all") query = query.eq("status", data.status);
+      if (data.environment && data.environment !== "all") query = query.eq("environment", data.environment);
+      if (cleanText(data.search, 100)) {
+        const term = cleanText(data.search, 100).replace(/[%,()]/g, "");
+        query = query.or(
+          `stripe_invoice_id.ilike.%${term}%,stripe_customer_id.ilike.%${term}%,stripe_subscription_id.ilike.%${term}%`,
+        );
+      }
+      return query;
+    };
+    const query = filter((supabaseAdmin.from as any)("merchant_billing_payments")
+      .select("*", { count: "exact" })).order("occurred_at", { ascending: false }).range(from, to);
+    const [{ data: rows, count, error }, summaryResult] = await Promise.all([
       query,
-      (supabaseAdmin.from as any)("merchant_billing_payments").select(
-        "status,amount_paid_cents,currency,occurred_at",
-      ),
+      filter((supabaseAdmin.from as any)("merchant_billing_payments").select(
+        "status,amount_paid_cents,currency,environment", { count: "exact" },
+      )).limit(1000),
     ]);
     if (error) throw new Error(error.message);
 
@@ -942,7 +1023,8 @@ export const adminListMerchantBillingPayments = createServerFn({ method: "POST" 
         .in("id", storeIds);
       for (const store of stores ?? []) storeMap.set(store.id, store);
     }
-    const all = summary ?? [];
+    const all = summaryResult.data ?? [];
+    const summaryAvailable = !summaryResult.error && typeof summaryResult.count === "number" && summaryResult.count === all.length;
     const paid = all.filter((row: any) => ["paid", "succeeded"].includes(row.status));
     const failed = all.filter((row: any) =>
       ["failed", "uncollectible", "void"].includes(row.status),
@@ -952,15 +1034,16 @@ export const adminListMerchantBillingPayments = createServerFn({ method: "POST" 
       count: count ?? 0,
       page,
       pageSize,
-      summary: {
+      summary: summaryAvailable ? {
         total: all.length,
         paid: paid.length,
         failed: failed.length,
-        collected_cents: paid.reduce(
+        collected_cents: paid.filter((row: any) => row.environment === "live" && row.currency?.toLowerCase() === "usd").reduce(
           (sum: number, row: any) => sum + Number(row.amount_paid_cents ?? 0),
           0,
         ),
-      },
+      } : null,
+      summary_unavailable: !summaryAvailable,
     };
   });
 
@@ -994,7 +1077,7 @@ export const adminListTrialConversions = createServerFn({ method: "POST" })
       rows,
       summary: {
         conversions: rows.length,
-        revenue_cents: rows.reduce(
+        revenue_cents: rows.filter((row: any) => row.environment === "live" && row.first_payment?.currency?.toLowerCase() === "usd").reduce(
           (sum: number, row: any) => sum + Number(row.amount_cents ?? 0),
           0,
         ),
@@ -1057,6 +1140,22 @@ async function auditSupportBestEffort(
   }
 }
 
+async function optionalSupportRead(query: any, label: string) {
+  try {
+    const result = await query;
+    if (result?.error) {
+      console.warn("Optional support context unavailable", {
+        label,
+        error: result.error?.message ?? String(result.error),
+      });
+    }
+    return result ?? { data: null, count: 0 };
+  } catch (error) {
+    console.warn("Optional support context unavailable", { label, error });
+    return { data: null, count: 0, error };
+  }
+}
+
 export const adminGetSupportCase = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
   .inputValidator((data: { ticketId: string }) => data)
@@ -1071,8 +1170,8 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
     if (!ticket) throw new Error("Support case not found");
 
     const [
-      { data: notes },
-      { data: events },
+      { data: notes, error: notesError },
+      { data: events, error: eventsError },
       { data: store },
       { data: assignee },
       { data: requester },
@@ -1083,40 +1182,69 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
         .select("*")
         .eq("ticket_id", data.ticketId)
         .order("created_at", { ascending: true }),
-      (supabaseAdmin.from as any)("support_ticket_events")
-        .select("*")
-        .eq("ticket_id", data.ticketId)
-        .order("created_at", { ascending: true }),
-      ticket.store_id
-        ? supabaseAdmin
-            .from("stores")
-            .select("id,name,email,phone,store_code,plan_tier,plan_status")
-            .eq("id", ticket.store_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      ticket.assigned_admin_id
-        ? supabaseAdmin
-            .from("profiles")
-            .select("id,email,full_name")
-            .eq("id", ticket.assigned_admin_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      ticket.requester_id
-        ? supabaseAdmin
-            .from("profiles")
-            .select("id,email,full_name,employee_id,status")
-            .eq("id", ticket.requester_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
-      ticket.device_registration_id
-        ? supabaseAdmin
-            .from("device_registrations")
-            .select("id,label,status,platform,last_seen_at")
-            .eq("id", ticket.device_registration_id)
-            .maybeSingle()
-        : Promise.resolve({ data: null }),
+      optionalSupportRead(
+        (supabaseAdmin.from as any)("support_ticket_events")
+          .select("*")
+          .eq("ticket_id", data.ticketId)
+          .order("created_at", { ascending: true }),
+        "case events",
+      ),
+      optionalSupportRead(
+        ticket.store_id
+          ? supabaseAdmin
+              .from("stores")
+              .select("id,name,email,phone,store_code,plan_tier,plan_status")
+              .eq("id", ticket.store_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "store context",
+      ),
+      optionalSupportRead(
+        ticket.assigned_admin_id
+          ? supabaseAdmin
+              .from("profiles")
+              .select("id,email,full_name")
+              .eq("id", ticket.assigned_admin_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "assignee context",
+      ),
+      optionalSupportRead(
+        ticket.requester_id
+          ? supabaseAdmin
+              .from("profiles")
+              .select("id,email,full_name,employee_id,status")
+              .eq("id", ticket.requester_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "requester context",
+      ),
+      optionalSupportRead(
+        ticket.device_registration_id
+          ? supabaseAdmin
+              .from("device_registrations")
+              .select("id,label,status,platform,last_seen_at")
+              .eq("id", ticket.device_registration_id)
+              .maybeSingle()
+          : Promise.resolve({ data: null }),
+        "attached device",
+      ),
     ]);
 
+    if (notesError) throw new Error(notesError.message);
+    let lifecycleEvents = events ?? [];
+    if (eventsError && isMissingRelationError(eventsError, "support_ticket_events")) {
+      const { data: history } = await optionalSupportRead(supabaseAdmin.from("audit_log")
+        .select("id,actor_id,actor_email,action,details,created_at")
+        .eq("entity", "ticket").eq("entity_id", data.ticketId)
+        .order("created_at", { ascending: true }), "case audit history");
+      lifecycleEvents = (history ?? []).map((event: any) => ({
+        ...event,
+        event_type: String(event.action).replace(/^admin\.ticket\./, ""),
+        from_status: event.details?.from ?? null,
+        to_status: event.details?.to ?? null,
+      }));
+    }
     const noteAuthorIds = Array.from(
       new Set((notes ?? []).map((note: any) => note.author_id).filter(Boolean)),
     );
@@ -1145,14 +1273,8 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       };
     });
 
-    try {
-      await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
-        last_admin_read_at: new Date().toISOString(),
-      });
-    } catch {
-      // Reading a case must never fail because an optional read-marker column
-      // has not reached production yet.
-    }
+    // Fetching is side-effect free. Background bubble queries must not mark
+    // unseen messages read or generate another Realtime refetch.
 
     const publicMessages = enrichedNotes.filter((note: any) => !note.internal);
     const problemMessage =
@@ -1173,7 +1295,7 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
         supportSessionsRes,
         subscriptionsRes,
         auditRes,
-      ] = await Promise.all([
+      ] = (await Promise.allSettled([
         supabaseAdmin
           .from("device_registrations")
           .select("id,label,status,platform,last_seen_at,status_snapshot,app_version,last_sync_at,updated_at")
@@ -1216,7 +1338,7 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
           .order("updated_at", { ascending: false })
           .limit(6),
         (supabaseAdmin.from as any)("admin_support_sessions")
-          .select("id,status,client_capability,requested_at,started_at,ended_at,expires_at,decision_note")
+          .select("id,status,client_capability,requested_at,started_at,ended_at,expires_at,decision_note,reason")
           .eq("store_id", ticket.store_id)
           .order("requested_at", { ascending: false })
           .limit(8),
@@ -1232,7 +1354,11 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
           .eq("store_id", ticket.store_id)
           .order("created_at", { ascending: false })
           .limit(20),
-      ]);
+      ])).map((result) =>
+        result.status === "fulfilled"
+          ? result.value
+          : { data: null, count: 0, error: result.reason },
+      ) as any[];
 
       const devices = devicesRes.data ?? [];
       if (resolvedDevice?.id) {
@@ -1251,6 +1377,13 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       const lastSeenMs = latestDevice?.last_seen_at ? new Date(latestDevice.last_seen_at).getTime() : 0;
 
       diagnostics = {
+        unavailable: [
+          ["Devices", devicesRes], ["Recent sales", recentSalesRes],
+          ["Sales totals", sales24hRes], ["Offline totals", offline24hRes],
+          ["Payment attempts", attemptsRes], ["Terminals", terminalsRes],
+          ["Register sessions", registerSessionsRes], ["Screen sharing", supportSessionsRes],
+          ["Subscription", subscriptionsRes], ["Audit history", auditRes],
+        ].filter(([, result]: any) => result.error).map(([label]) => label),
         generated_at: new Date().toISOString(),
         device_online: Boolean(lastSeenMs && Date.now() - lastSeenMs < 2 * 60 * 1000),
         latest_device: latestDevice,
@@ -1277,8 +1410,11 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       };
     }
 
+    const previousInvestigation = [...lifecycleEvents].reverse().find((event: any) => event.event_type === "investigation_started");
     const compatibleTicket = {
       ...ticket,
+      investigation_started_at: ticket.investigation_started_at ?? previousInvestigation?.created_at ?? null,
+      investigation_started_by: ticket.investigation_started_by ?? previousInvestigation?.actor_id ?? null,
       chat_status:
         ticket.chat_status ??
         (["resolved", "closed"].includes(String(ticket.status)) ? "ended" : "active"),
@@ -1291,7 +1427,7 @@ export const adminGetSupportCase = createServerFn({ method: "POST" })
       messages: publicMessages,
       problem_message: problemMessage,
       internal_notes: enrichedNotes.filter((note: any) => note.internal),
-      events: events ?? [],
+      events: lifecycleEvents,
       store: store ?? null,
       assignee: assignee ?? null,
       requester: requester ?? null,
@@ -1315,13 +1451,14 @@ export const adminClaimSupportCase = createServerFn({ method: "POST" })
       throw new Error("This case is already claimed by another admin");
     }
 
-    await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
+    if (["resolved", "closed"].includes(ticket.status)) throw new Error("Reopen this case before claiming it");
+    if (ticket.assigned_admin_id === context.userId) return { ok: true };
+    await updateSupportCaseState(supabaseAdmin, ticket, {
       assigned_admin_id: context.userId,
       claimed_at: new Date().toISOString(),
       chat_status: "active",
       chat_ended_at: null,
       chat_ended_by: null,
-      last_admin_read_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
     });
 
@@ -1364,7 +1501,8 @@ export const adminReleaseSupportCase = createServerFn({ method: "POST" })
     }
 
     const reason = cleanText(data.reason || "Released for another support admin.", 1000);
-    await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
+    await updateSupportCaseState(supabaseAdmin, ticket, {
+      status: ["investigating", "in_progress"].includes(ticket.status) ? "open" : ticket.status,
       assigned_admin_id: null,
       claimed_at: null,
       updated_at: new Date().toISOString(),
@@ -1412,6 +1550,11 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
       .maybeSingle();
     if (!ticket) throw new Error("Support case not found");
 
+    if (ticket.assigned_admin_id && ticket.assigned_admin_id !== context.userId) {
+      throw new Error("Only the assigned admin can change this case. Ask them to release it first.");
+    }
+    // Repeated clicks/replays acknowledge the already-persisted state.
+    if (ticket.status === data.status) return { ok: true };
     const currentStatus =
       (
         {
@@ -1420,6 +1563,14 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
           waiting_customer: "waiting_for_merchant",
         } as Record<string, string>
       )[String(ticket.status)] ?? String(ticket.status);
+
+    if (
+      ["open", "investigating", "waiting_for_merchant"].includes(currentStatus) &&
+      ticket.assigned_admin_id &&
+      ticket.assigned_admin_id !== context.userId
+    ) {
+      throw new Error("This active case is already assigned to another admin");
+    }
 
     const allowedTransitions: Record<string, string[]> = {
       open: ["investigating", "waiting_for_merchant", "resolved", "closed"],
@@ -1440,6 +1591,8 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
     let eventType = "status_changed";
     if (data.status === "investigating") {
       patch.claimed_at = ticket.claimed_at ?? now;
+      patch.investigation_started_at = now;
+      patch.investigation_started_by = context.userId;
       patch.chat_status = "active";
       patch.chat_ended_at = null;
       patch.chat_ended_by = null;
@@ -1488,7 +1641,7 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
 
     const reason = cleanText(data.reason, 2000);
     patch.updated_at = now;
-    await updateSupportTicketCompat(supabaseAdmin, data.ticketId, patch);
+    await updateSupportCaseState(supabaseAdmin, ticket, patch);
 
     await insertCaseEvent(
       supabaseAdmin,
@@ -1502,6 +1655,8 @@ export const adminTransitionSupportCase = createServerFn({ method: "POST" })
         reason: reason || null,
         resolution_summary: patch.resolution_summary ?? null,
         resolution_code: patch.resolution_code ?? null,
+        assigned_admin_id: patch.assigned_admin_id ?? ticket.assigned_admin_id ?? null,
+        investigation_started_at: data.status === "investigating" ? (patch.claimed_at ?? now) : null,
       },
     );
     await auditSupportBestEffort(supabaseAdmin, context, identity, {
@@ -1576,6 +1731,12 @@ export const adminSendSupportMessage = createServerFn({ method: "POST" })
       .maybeSingle();
     if (!ticket) throw new Error("Support case not found");
 
+    if (!data.internal && ticket.assigned_admin_id !== context.userId) {
+      throw new Error("Claim this case before replying");
+    }
+    if (!data.internal && (["resolved", "closed"].includes(ticket.status) || ticket.chat_status === "ended")) {
+      throw new Error("Reopen the case before replying");
+    }
     const enhancedMessage = await (supabaseAdmin.from as any)("support_ticket_notes").insert({
       ticket_id: data.ticketId,
       author_id: context.userId,
@@ -1585,6 +1746,9 @@ export const adminSendSupportMessage = createServerFn({ method: "POST" })
       sender_kind: "admin",
     });
     if (enhancedMessage.error) {
+      if (missingColumnName(enhancedMessage.error) !== "sender_kind") {
+        throw new Error(enhancedMessage.error.message);
+      }
       const fallbackMessage = await supabaseAdmin.from("support_ticket_notes").insert({
         ticket_id: data.ticketId,
         author_id: context.userId,
@@ -1597,7 +1761,6 @@ export const adminSendSupportMessage = createServerFn({ method: "POST" })
 
     if (!data.internal) {
       const patch: Record<string, unknown> = {
-        last_admin_read_at: new Date().toISOString(),
         chat_status: ticket.chat_status === "ended" ? "ended" : "active",
       };
       if (!ticket.first_response_at) patch.first_response_at = new Date().toISOString();
@@ -1731,17 +1894,22 @@ export const adminListCommunications = createServerFn({ method: "POST" })
 
 export const adminMarkCommunicationRead = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
-  .inputValidator((data: { ticketId: string }) => data)
+  .inputValidator((data: { ticketId: string; readThrough?: string }) => data)
   .handler(async ({ data, context }) => {
     await ensureSupportStaff(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    try {
-      await updateSupportTicketCompat(supabaseAdmin, data.ticketId, {
-        last_admin_read_at: new Date().toISOString(),
-      });
-    } catch {
-      /* optional read marker */
-    }
+    // Old tabs without a displayed-message watermark cannot advance read state.
+    if (!data.readThrough) return { ok: true };
+    const stamp = new Date(data.readThrough);
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:\d{2})$/.test(data.readThrough)
+      || !Number.isFinite(stamp.getTime()) || stamp.getTime() > Date.now()) throw new Error("Invalid read marker");
+    // Preserve PostgreSQL microseconds; Date.toISOString() would round down.
+    const readThrough = data.readThrough;
+    const { error } = await (supabaseAdmin.from as any)("support_tickets")
+      .update({ last_admin_read_at: readThrough })
+      .eq("id", data.ticketId)
+      .or(`last_admin_read_at.is.null,last_admin_read_at.lt.${readThrough}`);
+    if (error) throw new Error(error.message);
     return { ok: true };
   });
 
@@ -1752,6 +1920,7 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
       fullName: string;
       phone?: string;
       emailNotifications: boolean;
+      smsNotifications?: boolean;
       urgentCaseNotifications: boolean;
       liveChatNotifications: boolean;
     }) => data,
@@ -1761,6 +1930,15 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
     const fullName = cleanText(data.fullName, 160);
     if (!fullName) throw new Error("Full name is required");
     const phone = cleanText(data.phone, 80) || null;
+    if (data.smsNotifications === true) {
+      const { data: authIdentity } = await context.supabase.auth.getUser();
+      const authPhone = authIdentity?.user?.phone;
+      const verifiedPhone = authIdentity?.user?.phone_confirmed_at && authPhone
+        ? (authPhone.startsWith("+") ? authPhone : `+${authPhone}`) : null;
+      if (!phone || !verifiedPhone || phone !== verifiedPhone || !/^\+[1-9]\d{6,14}$/.test(phone)) {
+        throw new Error("SMS alerts require a verified account phone that matches your profile.");
+      }
+    }
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     await ensureAdminProfile(supabaseAdmin, context.userId);
     const profileUpdate = await supabaseAdmin
@@ -1769,7 +1947,7 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
       .eq("id", context.userId);
     if (profileUpdate.error) throw new Error(profileUpdate.error.message);
 
-    await upsertOptionalStaffProfile(supabaseAdmin, {
+    const preferencesSaved = await upsertOptionalStaffProfile(supabaseAdmin, {
       user_id: context.userId,
       title: identity.email === FOUNDER_EMAIL ? "Founder & CEO" : undefined,
       department: identity.email === FOUNDER_EMAIL ? "Executive" : undefined,
@@ -1777,10 +1955,15 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
       phone,
       notification_preferences: {
         email: Boolean(data.emailNotifications),
+        sms: data.smsNotifications === true,
         urgent_cases: Boolean(data.urgentCaseNotifications),
         live_chat: Boolean(data.liveChatNotifications),
       },
     });
+
+    if (!preferencesSaved) {
+      throw new Error("Admin profile updated, but notification preferences could not be saved. Apply the missing staff schema.");
+    }
 
     await audit(supabaseAdmin, context, identity, {
       action: "admin.profile.update",
@@ -1791,6 +1974,7 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
         phone_updated: Boolean(phone),
         notification_preferences: {
           email: Boolean(data.emailNotifications),
+          sms: data.smsNotifications === true,
           urgent_cases: Boolean(data.urgentCaseNotifications),
           live_chat: Boolean(data.liveChatNotifications),
         },
@@ -1913,7 +2097,13 @@ export const adminGetPrivateBusinessWorkspace = createServerFn({ method: "GET" }
         )
       : emptyRows;
 
-    const devices = devicesResult.data ?? [];
+    const { data: readerDiagnostics } = await withTimeout(
+      (supabaseAdmin.from as any)("admin_device_diagnostics")
+        .select("device_id,diagnostic,app_version,received_at").eq("store_id", storeId),
+      emptyRows, 3000,
+    );
+    const readerDiagnosticByDevice = new Map((readerDiagnostics ?? []).map((row: any) => [row.device_id, row]));
+    const devices = (devicesResult.data ?? []).map((device: any) => ({ ...device, reader_diagnostic: readerDiagnosticByDevice.get(device.id) ?? null }));
     const tickets = (ticketsResult.data ?? []).map((ticket: any) => ({
       ...ticket,
       chat_status: ["resolved", "closed"].includes(String(ticket.status)) ? "ended" : "active",
@@ -2032,7 +2222,6 @@ export const adminListPlatformIncidents = createServerFn({ method: "POST" })
     };
   });
 
-
 // SMS providers are configured by SEZA platform staff, never by merchants.
 // Only masked state is returned to the browser; secrets remain in the server database.
 export const adminGetSmsProvider = createServerFn({ method: "GET" })
@@ -2098,4 +2287,94 @@ export const adminSaveSmsProvider = createServerFn({ method: "POST" })
       details: { enabled: record.enabled, provider: record.provider },
     });
     return { ok: true };
+  });
+
+
+// Founder-only provider test. Never accepts a caller-supplied phone number or
+// message; testing is an explicit click, not a side effect of saving settings.
+async function founderSmsTestPhone(context: ServerContext): Promise<string | null> {
+  const { data, error } = await context.supabase.auth.getUser();
+  const user = data?.user;
+  if (error || user?.id !== context.userId || !user?.phone_confirmed_at || typeof user.phone !== "string") {
+    return null;
+  }
+  const phone = user.phone.startsWith("+") ? user.phone : `+${user.phone}`;
+  return /^\+[1-9]\d{6,14}$/.test(phone) ? phone : null;
+}
+
+export const adminSmsTestEligibility = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    await ensureFounder(context);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+    const phone = await founderSmsTestPhone(context);
+    const { status } = await readPlatformSmsConfig(supabaseAdmin);
+    return {
+      eligible: Boolean(phone) && status === "configured",
+      phoneVerified: Boolean(phone),
+      providerReady: status === "configured",
+    };
+  });
+
+export const adminSendSmsTest = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
+  .handler(async ({ context }) => {
+    const identity = await ensureFounder(context);
+    const phone = await founderSmsTestPhone(context);
+    if (!phone) throw new Error("Verify your Admin account phone number before testing SMS.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+    const { status, settings } = await readPlatformSmsConfig(supabaseAdmin);
+    if (status !== "configured" || !settings) throw new Error("Save and enable valid Twilio settings before testing SMS.");
+
+    // Unlike the ordinary rate-limit helper, this paid operation must fail
+    // closed if the durable database limiter cannot be reached.
+    const { createHash, randomUUID } = await import("node:crypto");
+    const scope = "admin.platform_sms.test";
+    const limit = await supabaseAdmin.rpc("consume_api_rate_limit", {
+      p_key_hash: createHash("sha256").update(`${scope}:${context.userId}`).digest("hex"),
+      p_scope: scope,
+      p_limit: 3,
+      p_window_seconds: 86400,
+      p_block_seconds: 0,
+    });
+    const reservation = Array.isArray(limit.data) ? limit.data[0] : limit.data;
+    if (limit.error || typeof reservation?.allowed !== "boolean") {
+      throw new Error("SMS test limit could not be verified. Try again later.");
+    }
+    if (!reservation.allowed) throw new Error("SMS test limit reached (3 per 24 hours).");
+
+    const testId = randomUUID();
+    const record = (action: string, details: { status: string }) => supabaseAdmin.from("audit_log").insert({
+      actor_id: context.userId,
+      actor_email: identity.email,
+      action,
+      entity: "platform_sms_settings",
+      entity_id: testId,
+      details,
+    });
+    const started = await record("admin.platform_sms.test_started", { status: "pending" });
+    if (started.error) throw new Error("Could not record the SMS test. No message sent.");
+
+    const { sendViaProvider } = await import("@/lib/sms/providers.server");
+    let outcome: "accepted" | "failed" | "delivery_unknown";
+    try {
+      const sent = await sendViaProvider("twilio", {
+        to: phone,
+        body: "SEZA POS: This is a test of your Admin SMS provider. If you received this message, text delivery is working.",
+        credentials: settings.credentials,
+        senderId: settings.sender_id,
+      });
+      outcome = sent.ok ? "accepted" : sent.deliveryUnknown ? "delivery_unknown" : "failed";
+    } catch {
+      outcome = "delivery_unknown";
+    }
+    try {
+      const result = await record("admin.platform_sms.test_result", { status: outcome });
+      if (result.error) return { status: "delivery_unknown" as const };
+    } catch {
+      return { status: "delivery_unknown" as const };
+    }
+    return { status: outcome };
   });

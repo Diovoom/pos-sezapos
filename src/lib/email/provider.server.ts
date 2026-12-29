@@ -6,6 +6,7 @@ type SezaEmailPayload = {
   text?: string;
   replyTo?: string;
   idempotencyKey?: string;
+  timeoutMs?: number;
 };
 
 export class EmailProviderError extends Error {
@@ -25,6 +26,7 @@ export async function sendSezaEmail(payload: SezaEmailPayload): Promise<{ id?: s
 
   const response = await fetch("https://api.resend.com/emails", {
     method: "POST",
+    ...(payload.timeoutMs ? { signal: AbortSignal.timeout(payload.timeoutMs) } : {}),
     headers: {
       Authorization: `Bearer ${apiKey}`,
       "Content-Type": "application/json",

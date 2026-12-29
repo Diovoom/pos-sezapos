@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute, Link, Outlet, useNavigate, useRouterState } from "@tanstack/react-router";
 import { useQuery, useQueryClient, keepPreviousData } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -252,7 +253,7 @@ function SupportPage() {
     }
   }
 
-  const c = countsQ.data ?? ({} as Record<string, number>);
+  const c = countsQ.isError ? {} as Record<string, number> : countsQ.data ?? ({} as Record<string, number>);
   const rows = listQ.data?.rows ?? [];
   const total = listQ.data?.count ?? 0;
   const pageCount = Math.max(1, Math.ceil(total / 25));
@@ -381,7 +382,7 @@ function SupportPage() {
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <QueueChip
           label="My open"
-          value={c.mine ?? 0}
+          value={c.mine ?? "—"}
           icon={<UserCheck className="h-4 w-4" />}
           active={search.assignee === "me"}
           onClick={() =>
@@ -392,7 +393,7 @@ function SupportPage() {
         />
         <QueueChip
           label="Unassigned"
-          value={c.unassigned ?? 0}
+          value={c.unassigned ?? "—"}
           icon={<Inbox className="h-4 w-4" />}
           active={search.assignee === "unassigned"}
           onClick={() =>
@@ -408,7 +409,7 @@ function SupportPage() {
         />
         <QueueChip
           label="Urgent active"
-          value={c.urgent ?? 0}
+          value={c.urgent ?? "—"}
           icon={<AlertTriangle className="h-4 w-4 text-red-600" />}
           active={search.priority === "urgent"}
           onClick={() =>
@@ -424,7 +425,7 @@ function SupportPage() {
         />
         <QueueChip
           label="All tickets"
-          value={c.all ?? 0}
+          value={c.all ?? "—"}
           icon={<Search className="h-4 w-4" />}
           active={search.assignee === "any" && search.priority === "all" && search.status === "all"}
           onClick={() =>
@@ -440,6 +441,9 @@ function SupportPage() {
           }
         />
       </div>
+
+      {countsQ.isError && <AdminQueryFailure label="support queue counts" retry={countsQ.refetch} />}
+      {agentsQ.isError && <AdminQueryFailure label="support agents" retry={agentsQ.refetch} />}
 
       {/* Status tabs */}
       <div className="flex flex-wrap gap-2 border-b">
@@ -687,7 +691,9 @@ function SupportPage() {
               <tbody>
                 {rows.map((ticket: any) => {
                   const finalStatus = ticket.status === "resolved" || ticket.status === "closed";
-                  return (
+                  if (listQ.isError) return <AdminQueryFailure label="support cases" retry={listQ.refetch} />;
+
+  return (
                     <tr
                       key={ticket.id}
                       className="border-t hover:bg-muted/20 cursor-pointer"
@@ -902,7 +908,7 @@ function QueueChip({
   onClick,
 }: {
   label: string;
-  value: number;
+  value: number | string;
   icon: React.ReactNode;
   active: boolean;
   onClick: () => void;

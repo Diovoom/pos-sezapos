@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -5,7 +6,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useAdminPermissions } from "@/lib/admin/permissions";
 import { adminPlatformHealth } from "@/lib/admin/admin.functions";
-import { Activity, Database, Mail, RefreshCw, ShieldCheck, Webhook } from "lucide-react";
+import {
+  Activity,
+  Database,
+  Mail,
+  MessageSquare,
+  RefreshCw,
+  ShieldCheck,
+  Webhook,
+} from "lucide-react";
 
 export const Route = createFileRoute("/_adminApp/admin/platform-health")({
   head: () => ({
@@ -18,7 +27,8 @@ export const Route = createFileRoute("/_adminApp/admin/platform-health")({
 });
 
 function PlatformHealthPage() {
-  const { data: perms } = useAdminPermissions();
+  const permissionQuery = useAdminPermissions();
+  const perms = permissionQuery.data;
   const canView = perms?.hasAny(["diagnostics.view", "platform_settings.view"]) ?? false;
   const query = useQuery({
     queryKey: ["admin", "platform-health"],
@@ -27,7 +37,9 @@ function PlatformHealthPage() {
     refetchInterval: 60_000,
   });
 
-  if (perms && !canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
+  if (permissionQuery.isError) return <AdminQueryFailure label="Admin permissions" retry={permissionQuery.refetch} />;
+  if (!perms) return <p role="status" className="text-sm text-muted-foreground">Checking access…</p>;
+  if (!canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
 
   const data = query.data;
   const services = data
@@ -67,10 +79,23 @@ function PlatformHealthPage() {
         {
           label: `Stripe subscription billing (${data.stripe_live.billing_mode})`,
           icon: Webhook,
-          ok:
-            data.stripe_live.billing_configured &&
-            data.stripe_live.billing_webhook_configured,
+          ok: data.stripe_live.billing_configured && data.stripe_live.billing_webhook_configured,
           detail: `${data.stripe_live.billing_configured ? "billing API key ready" : "billing API key missing"} · ${data.stripe_live.billing_webhook_configured ? "billing webhook ready" : "billing webhook secret missing"}`,
+        },
+        {
+          label: "Platform SMS receipts",
+          icon: MessageSquare,
+          ok: data.sms.configured,
+          detail:
+            data.sms.status === "configured"
+              ? "Provider settings present; delivery has not been verified"
+              : data.sms.status === "disabled"
+                ? "Provider sending is disabled"
+                : data.sms.status === "invalid"
+                  ? "Provider settings are incomplete or invalid"
+                  : data.sms.status === "unavailable"
+                    ? "Unable to read SMS settings"
+                    : "Set up a verified Twilio sending number in Admin settings",
         },
         {
           label: "Transactional email",
@@ -115,6 +140,10 @@ function PlatformHealthPage() {
         <CardContent>
           {query.isLoading ? (
             <p className="text-sm text-muted-foreground">Running service checks…</p>
+          ) : query.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              Could not read current platform health. Refresh checks to try again.
+            </p>
           ) : (
             <div className="divide-y rounded-lg border">
               {services.map((service) => {

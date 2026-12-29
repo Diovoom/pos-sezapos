@@ -13,7 +13,7 @@ import appCss from "../styles.css?url";
 import { reportAppError } from "../lib/error-reporting";
 import { Logo } from "@/components/brand/Logo";
 
-import { currentApp, dashboardUrl } from "@/lib/host";
+import { currentApp, dashboardUrl, isDashboardPath } from "@/lib/host";
 import { LEGAL_CONFIG } from "@/lib/legal/config";
 import { SOCIAL_LINKS } from "@/lib/social";
 
@@ -275,31 +275,7 @@ function RootComponent() {
 
     if (app === "marketing") {
       const path = window.location.pathname;
-      const dashboardPrefixes = [
-        "/auth",
-        "/signup",
-        "/select-plan",
-        "/reset-password",
-        "/dashboard",
-        "/sales",
-        "/products",
-        "/inventory",
-        "/customers",
-        "/employees",
-        "/payroll",
-        "/shifts",
-        "/reports",
-        "/devices",
-        "/settings",
-        "/help",
-        "/setup",
-        "/onboarding",
-        "/customer-display",
-                ];
-      const isDashboardPath = dashboardPrefixes.some(
-        (prefix) => path === prefix || path.startsWith(`${prefix}/`),
-      );
-      if (isDashboardPath) {
+      if (isDashboardPath(path)) {
         const suffix = `${path}${window.location.search}${window.location.hash}`;
         window.location.replace(dashboardUrl(suffix));
       }

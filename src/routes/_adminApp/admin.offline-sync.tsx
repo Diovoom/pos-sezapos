@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -15,16 +16,21 @@ export const Route = createFileRoute("/_adminApp/admin/offline-sync")({
 });
 
 function OfflineSyncPage() {
-  const { data: perms } = useAdminPermissions();
+  const permissionQuery = useAdminPermissions();
+  const perms = permissionQuery.data;
   const canView = perms?.hasAny(["businesses.view", "diagnostics.view"]) ?? false;
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["admin", "offline-sync"],
     queryFn: () => adminOfflineSyncOverview(),
     enabled: canView,
     refetchInterval: 60_000,
   });
 
-  if (perms && !canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
+  if (permissionQuery.isError) return <AdminQueryFailure label="Admin permissions" retry={permissionQuery.refetch} />;
+  if (!perms) return <p role="status" className="text-sm text-muted-foreground">Checking access…</p>;
+  if (!canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
+
+  if (isError) return <AdminQueryFailure label="offline sync records" retry={refetch} />;
 
   return (
     <div className="space-y-6">

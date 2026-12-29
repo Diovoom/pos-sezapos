@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pos-sezapos",
+  // Keep the deployed compatibility date; newer dates can change runtime behavior.
+  "compatibility_date": "2026-10-06",
+  // SEZA's custom SSR entry preserves host routing, security headers and CORS.
+  "main": "src/server.ts",
+  "workers_dev": true,
+  // Preserve existing dashboard-managed runtime variables and secrets.
+  "keep_vars": true,
+  "observability": {
+    "enabled": true
+  }
+  // Deployed custom domains remain managed in the Cloudflare dashboard.
+}

@@ -175,14 +175,53 @@ export const adminGlobalSearch = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
   .inputValidator((data: { query: string }) => data)
   .handler(async ({ data, context }) => {
-    await ensurePlatformStaff(context);
-    if (!data.query || data.query.trim().length < 1) return { results: [] };
-    const { data: results, error } = await context.supabase.rpc("admin_global_search", {
-      _q: data.query.trim(),
-      _limit: 25,
-    });
-    if (error) throw new Error(error.message);
-    return { results: results ?? [] };
+    const identity = await ensurePlatformStaff(context);
+    const term = String(data.query ?? "").trim().slice(0, 100);
+    if (!term) return { results: [] };
+    const superAdmin = identity.roles.includes("super_admin");
+    const supportAccess = identity.roles.some(role => ["super_admin", "operations_admin", "support_admin"].includes(role));
+    if (!superAdmin && !supportAccess) throw new Error("Global search is not available for this role.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    // Preserve the existing super-admin-only RPC boundary. Support-only roles
+    // may look up support cases but never receive cross-merchant owner data.
+    const results: Array<{ kind: string; id: string; store_id: string | null; label: string; sublabel: string }> = [];
+    if (superAdmin) {
+      const { data: core, error } = await context.supabase.rpc("admin_global_search", {
+        _q: term, _limit: 12,
+      });
+      if (error) throw new Error("Could not search businesses or owners.");
+      results.push(...(core ?? []));
+    }
+    const safeTerm = term.replace(/[%,()_*]/g, "").trim();
+    if (!safeTerm) return { results: results.slice(0, 25) };
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(safeTerm);
+    if (supportAccess) {
+      const ticketNumber = safeTerm.replace(/^#/, "");
+      const filters = [`subject.ilike.%${safeTerm}%`];
+      if (/^\d{1,12}$/.test(ticketNumber)) filters.push(`ticket_number.eq.${ticketNumber}`);
+      if (isUuid) filters.push(`id.eq.${safeTerm}`);
+      const { data: tickets, error } = await supabaseAdmin.from("support_tickets")
+        .select("id,ticket_number,subject,status,store_id").or(filters.join(","))
+        .order("updated_at", { ascending: false }).limit(10);
+      if (error) throw new Error("Could not search support cases.");
+      const mapped = (tickets ?? []).map(ticket => ({
+        kind: "support", id: ticket.id, store_id: ticket.store_id,
+        label: `#${ticket.ticket_number} · ${ticket.subject}`, sublabel: ticket.status,
+      }));
+      results.unshift(...mapped);
+    }
+    if (superAdmin) {
+      const filters = [`label.ilike.%${safeTerm}%`];
+      if (isUuid) filters.push(`id.eq.${safeTerm}`);
+      const { data: devices, error } = await supabaseAdmin.from("device_registrations")
+        .select("id,label,status,store_id").or(filters.join(",")).limit(8);
+      if (error) throw new Error("Could not search POS registers.");
+      results.push(...(devices ?? []).map(device => ({
+        kind: "register", id: device.id, store_id: device.store_id,
+        label: device.label, sublabel: device.status,
+      })));
+    }
+    return { results: results.slice(0, 25) };
   });
 
 // ============================================================================
@@ -1365,62 +1404,26 @@ export const adminTicketCounts = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await ensureSupportStaff(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const statuses = ["open", "resolved", "closed"];
-    const counts: Record<string, number> = {
-      all: 0,
-      mine: 0,
-      unassigned: 0,
-      urgent: 0,
-      open: 0,
-      investigating: 0,
-      waiting_for_merchant: 0,
-      resolved: 0,
-      closed: 0,
+    const countQuery = () => supabaseAdmin.from("support_tickets").select("id", { count: "exact", head: true });
+    const activeQuery = () => countQuery().not("status", "in", "(resolved,closed)");
+    const queries = {
+      all: countQuery(),
+      mine: activeQuery().eq("assigned_admin_id", context.userId),
+      unassigned: activeQuery().is("assigned_admin_id", null),
+      urgent: activeQuery().eq("priority", "urgent"),
+      open: countQuery().eq("status", "open"),
+      investigating: countQuery().in("status", ["investigating", "waiting_support", "in_progress"]),
+      waiting_for_merchant: countQuery().in("status", ["waiting_for_merchant", "waiting_customer"]),
+      resolved: countQuery().eq("status", "resolved"),
+      closed: countQuery().eq("status", "closed"),
+      active: activeQuery(),
     };
-    const [{ count: total }, { count: mine }, { count: unassigned }, { count: urgent }] =
-      await Promise.all([
-        supabaseAdmin.from("support_tickets").select("*", { count: "exact", head: true }),
-        supabaseAdmin
-          .from("support_tickets")
-          .select("*", { count: "exact", head: true })
-          .eq("assigned_admin_id", context.userId)
-          .not("status", "in", "(resolved,closed)"),
-        supabaseAdmin
-          .from("support_tickets")
-          .select("*", { count: "exact", head: true })
-          .is("assigned_admin_id", null)
-          .not("status", "in", "(resolved,closed)"),
-        supabaseAdmin
-          .from("support_tickets")
-          .select("*", { count: "exact", head: true })
-          .eq("priority", "urgent")
-          .not("status", "in", "(resolved,closed)"),
-      ]);
-    counts.all = total ?? 0;
-    counts.mine = mine ?? 0;
-    counts.unassigned = unassigned ?? 0;
-    counts.urgent = urgent ?? 0;
-    for (const s of statuses) {
-      const { count } = await supabaseAdmin
-        .from("support_tickets")
-        .select("*", { count: "exact", head: true })
-        .eq("status", s);
-      counts[s] = count ?? 0;
-    }
-    const [{ count: investigating }, { count: waiting }] = await Promise.all([
-      supabaseAdmin
-        .from("support_tickets")
-        .select("*", { count: "exact", head: true })
-        .in("status", ["investigating", "waiting_support", "in_progress"]),
-      supabaseAdmin
-        .from("support_tickets")
-        .select("*", { count: "exact", head: true })
-        .in("status", ["waiting_for_merchant", "waiting_customer"]),
-    ]);
-    counts.investigating = investigating ?? 0;
-    counts.waiting_for_merchant = waiting ?? 0;
-    counts.active = counts.open + counts.investigating + counts.waiting_for_merchant;
-    return counts;
+    const results = await Promise.all(Object.entries(queries).map(async ([key, query]) => {
+      const result = await query;
+      if (result.error || typeof result.count !== "number") throw new Error("Could not load support queue counts. Try again.");
+      return [key, result.count] as const;
+    }));
+    return Object.fromEntries(results) as Record<string, number>;
   });
 
 export const adminListSupportAgents = createServerFn({ method: "GET" })
@@ -1428,16 +1431,18 @@ export const adminListSupportAgents = createServerFn({ method: "GET" })
   .handler(async ({ context }) => {
     await ensureSupportStaff(context);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const { data: roleRows } = await supabaseAdmin
+    const { data: roleRows, error: roleError } = await supabaseAdmin
       .from("user_roles")
       .select("user_id, role")
       .in("role", ["super_admin", "operations_admin", "support_admin"]);
+    if (roleError) throw new Error("Could not load support agents.");
     const ids = Array.from(new Set((roleRows ?? []).map((r: any) => r.user_id)));
     if (!ids.length) return [];
-    const { data: profs } = await supabaseAdmin
+    const { data: profs, error: profileError } = await supabaseAdmin
       .from("profiles")
       .select("id, email, full_name")
-      .in("id", ids);
+      .in("id", ids).eq("status", "active");
+    if (profileError) throw new Error("Could not load support agent profiles.");
     return (profs ?? []).map((p: any) => ({
       id: p.id,
       email: p.email,
@@ -1709,7 +1714,7 @@ export const adminExportAuditLogs = createServerFn({ method: "POST" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     let q = supabaseAdmin
       .from("audit_log")
-      .select("created_at, actor_email, action, entity, entity_id, store_id, details")
+      .select("created_at, actor_email, action, entity, entity_id, store_id, details", { count: "exact" })
       .order("created_at", { ascending: false })
       .limit(10000);
     if (data.storeId) q = q.eq("store_id", data.storeId);
@@ -1718,12 +1723,14 @@ export const adminExportAuditLogs = createServerFn({ method: "POST" })
     if (data.entity) q = q.eq("entity", data.entity);
     if (data.from) q = q.gte("created_at", data.from);
     if (data.to) q = q.lte("created_at", data.to);
-    const { data: rows, error } = await q;
+    const { data: rows, error, count } = await q;
     if (error) throw new Error(error.message);
     const esc = (v: any) => {
       if (v == null) return "";
-      const s = typeof v === "string" ? v : JSON.stringify(v);
-      return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+      const raw = typeof v === "string" ? v : JSON.stringify(v);
+      // Prevent spreadsheet formula execution in untrusted audit fields.
+      const s = /^\s*[=+@-]|^[\t\r\n]/.test(raw) ? "'" + raw : raw;
+      return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const header = "created_at,actor_email,action,entity,entity_id,store_id,details";
     const body = (rows ?? [])
@@ -1733,7 +1740,7 @@ export const adminExportAuditLogs = createServerFn({ method: "POST" })
           .join(","),
       )
       .join("\n");
-    return { csv: `${header}\n${body}`, count: rows?.length ?? 0 };
+    return { csv: `${header}\n${body}`, count: rows?.length ?? 0, truncated: typeof count === "number" && count > (rows?.length ?? 0) };
   });
 
 export const adminSubscriptionStats = createServerFn({ method: "GET" })
@@ -2146,6 +2153,8 @@ export const adminPlatformHealth = createServerFn({ method: "GET" })
     const stripeLiveWebhookConfigured = Boolean(process.env.PAYMENTS_LIVE_WEBHOOK_SECRET);
     const stripeTerminalLiveWebhookConfigured = Boolean(process.env.STRIPE_TERMINAL_LIVE_WEBHOOK_SECRET);
     const emailConfigured = Boolean(process.env.RESEND_API_KEY);
+    const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+    const smsStatus = (await readPlatformSmsConfig(supabaseAdmin)).status;
     const supabaseConfigured = Boolean(
       process.env.SUPABASE_URL &&
       process.env.SUPABASE_PUBLISHABLE_KEY &&
@@ -2177,6 +2186,7 @@ export const adminPlatformHealth = createServerFn({ method: "GET" })
             : stripeSandboxWebhookConfigured,
       },
       email: { configured: emailConfigured },
+      sms: { configured: smsStatus === "configured", status: smsStatus },
       app_version:
         process.env.APP_VERSION ??
         process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12) ??

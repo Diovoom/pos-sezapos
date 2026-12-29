@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -54,7 +55,7 @@ function AuditLogsPage() {
     to: toDate ? new Date(toDate + "T23:59:59").toISOString() : undefined,
   });
 
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["admin_audit", action, entity, actorEmail, storeId, fromDate, toDate, page],
     queryFn: () => list({ data: { ...commonFilters(), page, pageSize: 100 } }),
   });
@@ -73,7 +74,8 @@ function AuditLogsPage() {
       a.download = `audit-logs-${new Date().toISOString().slice(0, 10)}.csv`;
       a.click();
       URL.revokeObjectURL(url);
-      toast.success(`Exported ${r.count} rows`);
+      if (r.truncated) toast.warning(`Exported ${r.count} rows only. Narrow the filters to export the rest.`);
+      else toast.success(`Exported ${r.count} rows`);
     } catch (e: any) {
       toast.error(e?.message ?? "Export failed");
     }
@@ -88,6 +90,8 @@ function AuditLogsPage() {
     setToDate("");
     setPage(1);
   }
+
+  if (isError) return <AdminQueryFailure label="audit logs" retry={refetch} />;
 
   return (
     <div className="space-y-6">

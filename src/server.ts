@@ -2,6 +2,7 @@ import "./lib/error-capture";
 
 import { consumeLastCapturedError } from "./lib/error-capture";
 import { renderErrorPage } from "./lib/error-page";
+import { canonicalHtmlRedirect } from "./lib/host";
 
 type ServerEntry = {
   fetch: (request: Request, env: unknown, ctx: unknown) => Promise<Response> | Response;
@@ -177,6 +178,14 @@ function applyEdgeSecurityPolicy(request: Request, response: Response): Response
 export default {
   async fetch(request: Request, env: unknown, ctx: unknown) {
     try {
+      const canonicalUrl = canonicalHtmlRedirect(request);
+      if (canonicalUrl) {
+        const redirect = new Response(null, {
+          status: 302,
+          headers: { Location: canonicalUrl.toString(), "Cache-Control": "no-store", Vary: "Accept" },
+        });
+        return applyEdgeSecurityPolicy(request, applySearchIndexPolicy(request, redirect));
+      }
       const handler = await getServerEntry();
       const routedRequest = rewriteKeyyBeautyHtmlRequest(request);
       const response = await handler.fetch(routedRequest, env, ctx);
