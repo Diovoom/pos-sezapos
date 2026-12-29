@@ -47,6 +47,11 @@ jobs:
         run: npm run lint
       - name: Build hosted website
         run: npm run build
+      - name: Verify Cloudflare Worker bundle (no upload)
+        env:
+          CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: "false"
+          WRANGLER_SEND_METRICS: "false"
+        run: npm run verify:worker
       - name: Build and sync Android web assets
         run: npm run android:sync
       - name: Compile Android debug APK
