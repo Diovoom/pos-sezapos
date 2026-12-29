@@ -55,9 +55,9 @@ export function SmsReceiptPanel({
   const [country, setCountry] = useState<CountryCode>(defaultCountry);
   const [raw, setRaw] = useState("");
   const [sending, setSending] = useState(false);
-  const [deliveryStatus, setDeliveryStatus] = useState<"sent" | "queued" | "already_sent" | null>(
-    null,
-  );
+  const [deliveryStatus, setDeliveryStatus] = useState<
+    "accepted" | "queued" | "already_sent" | null
+  >(null);
   const options = useMemo(() => buildCountryOptions(defaultCountry), [defaultCountry]);
 
   useEffect(() => setCountry(defaultCountry), [defaultCountry]);
@@ -97,16 +97,18 @@ export function SmsReceiptPanel({
         idempotencyKey: `receipt-${data.transactionId}-${e164}`,
       });
       if (!res.ok) {
-        toast.error(userFacingError(res.error, "The text receipt could not be sent. Please try again."));
+        toast.error(
+          userFacingError(res.error, "The text receipt could not be sent. Please try again."),
+        );
         return;
       }
-      setDeliveryStatus(res.queued ? "queued" : res.alreadySent ? "already_sent" : "sent");
+      setDeliveryStatus(res.queued ? "queued" : res.alreadySent ? "already_sent" : "accepted");
       toast.success(
         res.queued
           ? "SMS receipt queued  -  it will send when the register reconnects"
           : res.alreadySent
-            ? "Already sent to this number"
-            : "SMS receipt sent",
+            ? "SMS already accepted by provider"
+            : "SMS accepted by provider; delivery not yet confirmed",
       );
       onSent?.();
     } finally {
@@ -121,8 +123,8 @@ export function SmsReceiptPanel({
         {deliveryStatus === "queued"
           ? "Queued for"
           : deliveryStatus === "already_sent"
-            ? "Already sent to"
-            : "Sent to"}{" "}
+            ? "Already accepted for"
+            : "Accepted for delivery to"}{" "}
         {formatted}
       </div>
     );

@@ -811,6 +811,14 @@ export const adminGetPlatformSettings = createServerFn({ method: "GET" })
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     const profile = await ensureAdminProfile(supabaseAdmin, context.userId);
     const staff = await readOptionalStaffProfile(supabaseAdmin, context.userId);
+    const { data: authIdentity } = await context.supabase.auth.getUser();
+    const authPhone = authIdentity?.user?.phone;
+    const verifiedAlertPhone = authIdentity?.user?.phone_confirmed_at && authPhone
+      ? (authPhone.startsWith("+") ? authPhone : `+${authPhone}`) : null;
+    const deliveryResult = await (supabaseAdmin.from as any)("admin_notification_deliveries")
+      .select("channel,event_kind,status,created_at")
+      .eq("recipient_id", context.userId).order("created_at", { ascending: false }).limit(5);
+    const deliveriesReady = !deliveryResult.error;
     const settingsResult = await (supabaseAdmin.from as any)("platform_settings")
       .select("*")
       .eq("id", "global")
@@ -846,6 +854,12 @@ export const adminGetPlatformSettings = createServerFn({ method: "GET" })
       roles: identity.roles,
       is_founder: isFounder,
       schema_ready: Boolean(staff) && (!settingsResult.error || Boolean(auditFallback)),
+      alerts: {
+        available: deliveriesReady,
+        sms_phone_verified: Boolean(verifiedAlertPhone),
+        sms_phone_matches: Boolean(verifiedAlertPhone && (staff?.phone ?? profile?.phone) === verifiedAlertPhone),
+        recent: deliveriesReady ? deliveryResult.data ?? [] : [],
+      },
     };
   });
 
@@ -1850,6 +1864,7 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
       fullName: string;
       phone?: string;
       emailNotifications: boolean;
+      smsNotifications?: boolean;
       urgentCaseNotifications: boolean;
       liveChatNotifications: boolean;
     }) => data,
@@ -1859,6 +1874,15 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
     const fullName = cleanText(data.fullName, 160);
     if (!fullName) throw new Error("Full name is required");
     const phone = cleanText(data.phone, 80) || null;
+    if (data.smsNotifications === true) {
+      const { data: authIdentity } = await context.supabase.auth.getUser();
+      const authPhone = authIdentity?.user?.phone;
+      const verifiedPhone = authIdentity?.user?.phone_confirmed_at && authPhone
+        ? (authPhone.startsWith("+") ? authPhone : `+${authPhone}`) : null;
+      if (!phone || !verifiedPhone || phone !== verifiedPhone || !/^\+[1-9]\d{6,14}$/.test(phone)) {
+        throw new Error("SMS alerts require a verified account phone that matches your profile.");
+      }
+    }
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
     await ensureAdminProfile(supabaseAdmin, context.userId);
     const profileUpdate = await supabaseAdmin
@@ -1867,7 +1891,7 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
       .eq("id", context.userId);
     if (profileUpdate.error) throw new Error(profileUpdate.error.message);
 
-    await upsertOptionalStaffProfile(supabaseAdmin, {
+    const preferencesSaved = await upsertOptionalStaffProfile(supabaseAdmin, {
       user_id: context.userId,
       title: identity.email === FOUNDER_EMAIL ? "Founder & CEO" : undefined,
       department: identity.email === FOUNDER_EMAIL ? "Executive" : undefined,
@@ -1875,10 +1899,15 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
       phone,
       notification_preferences: {
         email: Boolean(data.emailNotifications),
+        sms: data.smsNotifications === true,
         urgent_cases: Boolean(data.urgentCaseNotifications),
         live_chat: Boolean(data.liveChatNotifications),
       },
     });
+
+    if (!preferencesSaved) {
+      throw new Error("Admin profile updated, but notification preferences could not be saved. Apply the missing staff schema.");
+    }
 
     await audit(supabaseAdmin, context, identity, {
       action: "admin.profile.update",
@@ -1889,6 +1918,7 @@ export const adminUpdateMyProfile = createServerFn({ method: "POST" })
         phone_updated: Boolean(phone),
         notification_preferences: {
           email: Boolean(data.emailNotifications),
+          sms: data.smsNotifications === true,
           urgent_cases: Boolean(data.urgentCaseNotifications),
           live_chat: Boolean(data.liveChatNotifications),
         },
@@ -2201,4 +2231,94 @@ export const adminSaveSmsProvider = createServerFn({ method: "POST" })
       details: { enabled: record.enabled, provider: record.provider },
     });
     return { ok: true };
+  });
+
+
+// Founder-only provider test. Never accepts a caller-supplied phone number or
+// message; testing is an explicit click, not a side effect of saving settings.
+async function founderSmsTestPhone(context: ServerContext): Promise<string | null> {
+  const { data, error } = await context.supabase.auth.getUser();
+  const user = data?.user;
+  if (error || user?.id !== context.userId || !user?.phone_confirmed_at || typeof user.phone !== "string") {
+    return null;
+  }
+  const phone = user.phone.startsWith("+") ? user.phone : `+${user.phone}`;
+  return /^\+[1-9]\d{6,14}$/.test(phone) ? phone : null;
+}
+
+export const adminSmsTestEligibility = createServerFn({ method: "GET" })
+  .middleware([requireSupabaseAuth])
+  .handler(async ({ context }) => {
+    await ensureFounder(context);
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+    const phone = await founderSmsTestPhone(context);
+    const { status } = await readPlatformSmsConfig(supabaseAdmin);
+    return {
+      eligible: Boolean(phone) && status === "configured",
+      phoneVerified: Boolean(phone),
+      providerReady: status === "configured",
+    };
+  });
+
+export const adminSendSmsTest = createServerFn({ method: "POST" })
+  .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
+  .handler(async ({ context }) => {
+    const identity = await ensureFounder(context);
+    const phone = await founderSmsTestPhone(context);
+    if (!phone) throw new Error("Verify your Admin account phone number before testing SMS.");
+    const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+    const { status, settings } = await readPlatformSmsConfig(supabaseAdmin);
+    if (status !== "configured" || !settings) throw new Error("Save and enable valid Twilio settings before testing SMS.");
+
+    // Unlike the ordinary rate-limit helper, this paid operation must fail
+    // closed if the durable database limiter cannot be reached.
+    const { createHash, randomUUID } = await import("node:crypto");
+    const scope = "admin.platform_sms.test";
+    const limit = await supabaseAdmin.rpc("consume_api_rate_limit", {
+      p_key_hash: createHash("sha256").update(`${scope}:${context.userId}`).digest("hex"),
+      p_scope: scope,
+      p_limit: 3,
+      p_window_seconds: 86400,
+      p_block_seconds: 0,
+    });
+    const reservation = Array.isArray(limit.data) ? limit.data[0] : limit.data;
+    if (limit.error || typeof reservation?.allowed !== "boolean") {
+      throw new Error("SMS test limit could not be verified. Try again later.");
+    }
+    if (!reservation.allowed) throw new Error("SMS test limit reached (3 per 24 hours).");
+
+    const testId = randomUUID();
+    const record = (action: string, details: { status: string }) => supabaseAdmin.from("audit_log").insert({
+      actor_id: context.userId,
+      actor_email: identity.email,
+      action,
+      entity: "platform_sms_settings",
+      entity_id: testId,
+      details,
+    });
+    const started = await record("admin.platform_sms.test_started", { status: "pending" });
+    if (started.error) throw new Error("Could not record the SMS test. No message sent.");
+
+    const { sendViaProvider } = await import("@/lib/sms/providers.server");
+    let outcome: "accepted" | "failed" | "delivery_unknown";
+    try {
+      const sent = await sendViaProvider("twilio", {
+        to: phone,
+        body: "SEZA POS: This is a test of your Admin SMS provider. If you received this message, text delivery is working.",
+        credentials: settings.credentials,
+        senderId: settings.sender_id,
+      });
+      outcome = sent.ok ? "accepted" : sent.deliveryUnknown ? "delivery_unknown" : "failed";
+    } catch {
+      outcome = "delivery_unknown";
+    }
+    try {
+      const result = await record("admin.platform_sms.test_result", { status: outcome });
+      if (result.error) return { status: "delivery_unknown" as const };
+    } catch {
+      return { status: "delivery_unknown" as const };
+    }
+    return { status: outcome };
   });

@@ -5,7 +5,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { useAdminPermissions } from "@/lib/admin/permissions";
 import { adminPlatformHealth } from "@/lib/admin/admin.functions";
-import { Activity, Database, Mail, RefreshCw, ShieldCheck, Webhook } from "lucide-react";
+import {
+  Activity,
+  Database,
+  Mail,
+  MessageSquare,
+  RefreshCw,
+  ShieldCheck,
+  Webhook,
+} from "lucide-react";
 
 export const Route = createFileRoute("/_adminApp/admin/platform-health")({
   head: () => ({
@@ -67,10 +75,23 @@ function PlatformHealthPage() {
         {
           label: `Stripe subscription billing (${data.stripe_live.billing_mode})`,
           icon: Webhook,
-          ok:
-            data.stripe_live.billing_configured &&
-            data.stripe_live.billing_webhook_configured,
+          ok: data.stripe_live.billing_configured && data.stripe_live.billing_webhook_configured,
           detail: `${data.stripe_live.billing_configured ? "billing API key ready" : "billing API key missing"} · ${data.stripe_live.billing_webhook_configured ? "billing webhook ready" : "billing webhook secret missing"}`,
+        },
+        {
+          label: "Platform SMS receipts",
+          icon: MessageSquare,
+          ok: data.sms.configured,
+          detail:
+            data.sms.status === "configured"
+              ? "Provider settings present; delivery has not been verified"
+              : data.sms.status === "disabled"
+                ? "Provider sending is disabled"
+                : data.sms.status === "invalid"
+                  ? "Provider settings are incomplete or invalid"
+                  : data.sms.status === "unavailable"
+                    ? "Unable to read SMS settings"
+                    : "Set up a verified Twilio sending number in Admin settings",
         },
         {
           label: "Transactional email",
@@ -115,6 +136,10 @@ function PlatformHealthPage() {
         <CardContent>
           {query.isLoading ? (
             <p className="text-sm text-muted-foreground">Running service checks…</p>
+          ) : query.isError ? (
+            <p role="alert" className="text-sm text-destructive">
+              Could not read current platform health. Refresh checks to try again.
+            </p>
           ) : (
             <div className="divide-y rounded-lg border">
               {services.map((service) => {

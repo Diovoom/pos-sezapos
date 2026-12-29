@@ -48,12 +48,24 @@ export const Route = createFileRoute("/api/public/health")({
           authentication = "degraded";
         }
         const email = process.env.RESEND_API_KEY ? "configured" : "not_configured";
-        const sms = process.env.TWILIO_ACCOUNT_SID || process.env.TWILIO_AUTH_TOKEN ? "configured" : "not_configured";
+        // SMS receipts use server-only database configuration, not environment
+        // credentials. Do not return provider credentials or imply delivery.
+        let sms: string = "unavailable";
+        try {
+          const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+          const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+          sms = (await readPlatformSmsConfig(supabaseAdmin)).status;
+        } catch {
+          // Database/configuration errors remain visible without exposing details.
+        }
         const payments =
           process.env.STRIPE_SANDBOX_SECRET_KEY || process.env.STRIPE_LIVE_SECRET_KEY
             ? "configured"
             : "not_configured";
-        const overall = database === "operational" && authentication === "operational" ? "operational" : "degraded";
+        const overall =
+          database === "operational" && authentication === "operational"
+            ? "operational"
+            : "degraded";
         return Response.json(
           {
             product: "SEZA POS",
@@ -62,7 +74,10 @@ export const Route = createFileRoute("/api/public/health")({
               website: "operational",
               authentication,
               database,
-              owner_dashboard: database === "operational" && authentication === "operational" ? "operational" : "degraded",
+              owner_dashboard:
+                database === "operational" && authentication === "operational"
+                  ? "operational"
+                  : "degraded",
               android_sync: database,
               email,
               sms,

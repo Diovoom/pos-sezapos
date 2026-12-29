@@ -2146,6 +2146,8 @@ export const adminPlatformHealth = createServerFn({ method: "GET" })
     const stripeLiveWebhookConfigured = Boolean(process.env.PAYMENTS_LIVE_WEBHOOK_SECRET);
     const stripeTerminalLiveWebhookConfigured = Boolean(process.env.STRIPE_TERMINAL_LIVE_WEBHOOK_SECRET);
     const emailConfigured = Boolean(process.env.RESEND_API_KEY);
+    const { readPlatformSmsConfig } = await import("@/lib/sms/platform-config.server");
+    const smsStatus = (await readPlatformSmsConfig(supabaseAdmin)).status;
     const supabaseConfigured = Boolean(
       process.env.SUPABASE_URL &&
       process.env.SUPABASE_PUBLISHABLE_KEY &&
@@ -2177,6 +2179,7 @@ export const adminPlatformHealth = createServerFn({ method: "GET" })
             : stripeSandboxWebhookConfigured,
       },
       email: { configured: emailConfigured },
+      sms: { configured: smsStatus === "configured", status: smsStatus },
       app_version:
         process.env.APP_VERSION ??
         process.env.VERCEL_GIT_COMMIT_SHA?.slice(0, 12) ??

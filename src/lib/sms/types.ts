@@ -30,5 +30,4 @@ export type SmsSettings = {
 };
 
 export type SmsSendResult =
-  | { ok: true; providerMessageId?: string; raw?: unknown }
-  | { ok: false; error: string; raw?: unknown };
+  { ok: true; providerMessageId: string } | { ok: false; error: string; deliveryUnknown?: boolean };

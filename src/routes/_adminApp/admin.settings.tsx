@@ -61,7 +61,8 @@ function SettingsPage() {
   const [profile, setProfile] = useState({
     fullName: "",
     phone: "",
-    emailNotifications: true,
+    emailNotifications: false,
+    smsNotifications: false,
     urgentCaseNotifications: true,
     liveChatNotifications: true,
   });
@@ -87,7 +88,8 @@ function SettingsPage() {
     setProfile({
       fullName: data.profile?.full_name ?? "",
       phone: data.staff?.phone ?? data.profile?.phone ?? "",
-      emailNotifications: prefs.email ?? true,
+      emailNotifications: prefs.email === true,
+      smsNotifications: prefs.sms === true,
       urgentCaseNotifications: prefs.urgent_cases ?? true,
       liveChatNotifications: prefs.live_chat ?? true,
     });
@@ -280,6 +282,20 @@ function SettingsPage() {
               onCheckedChange={(value) => setProfile((p) => ({ ...p, emailNotifications: value }))}
             />
             <ToggleRow
+              label="SMS notifications"
+              note={data.alerts.sms_phone_matches
+                ? "Send opted-in support alerts to your verified account phone"
+                : "Requires a verified account phone matching your profile"}
+              checked={profile.smsNotifications}
+              onCheckedChange={(value) => {
+                if (value && !data.alerts.sms_phone_matches) {
+                  toast.error("Verify your account phone before enabling SMS alerts.");
+                  return;
+                }
+                setProfile((p) => ({ ...p, smsNotifications: value }));
+              }}
+            />
+            <ToggleRow
               label="Urgent support alerts"
               note="Urgent merchant problems and store-down reports"
               checked={profile.urgentCaseNotifications}
@@ -298,6 +314,22 @@ function SettingsPage() {
             <Button onClick={updateProfile} disabled={busy}>
               Save notification preferences
             </Button>
+            <div className="space-y-2 rounded-lg border p-3 text-sm">
+              <div className="font-medium">Recent notification attempts</div>
+              {!data.alerts.available ? (
+                <p role="alert" className="text-destructive">Delivery tracking is unavailable. Apply the Admin notification migration.</p>
+              ) : data.alerts.recent.length === 0 ? (
+                <p className="text-muted-foreground">No external alert attempts yet. New messages remain available in Admin support.</p>
+              ) : data.alerts.recent.map((attempt: {channel: string; event_kind: string; status: string; created_at: string}, index: number) => (
+                <div key={`${attempt.created_at}-${index}`} className="flex items-center justify-between gap-2">
+                  <span>{attempt.channel.toUpperCase()} · {attempt.event_kind === "urgent_case" ? "Urgent case" : "Support message"}</span>
+                  <Badge variant={attempt.status === "accepted" ? "default" : "outline"}>
+                    {attempt.status === "accepted" ? "Provider accepted" : attempt.status.replaceAll("_", " ")}
+                  </Badge>
+                </div>
+              ))}
+              <p className="text-xs text-muted-foreground">Provider acceptance is not confirmed delivery. External alerts are rate-limited; use Admin support for every message.</p>
+            </div>
           </CardContent>
         </Card>
       </div>

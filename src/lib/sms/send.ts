@@ -56,9 +56,11 @@ export async function sendSms(
   options: SendOptions = {},
 ): Promise<SendSmsResult> {
   const queueOnNetworkFailure = options.queueOnNetworkFailure !== false;
+  // Stable across the initial attempt and an offline retry.
+  const payload = { ...args, idempotencyKey: args.idempotencyKey || `sms-${crypto.randomUUID()}` };
 
   if (!isOnlineNow()) {
-    return queueOnNetworkFailure ? queueSms(args) : { ok: false, error: "Offline" };
+    return queueOnNetworkFailure ? queueSms(payload) : { ok: false, error: "Offline" };
   }
 
   const { data } = await supabase.auth.getSession();
@@ -72,18 +74,34 @@ export async function sendSms(
     const res = await request(sendUrl(), {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-      body: JSON.stringify(args),
+      body: JSON.stringify(payload),
     });
     const body: any = await res.json().catch(() => ({}));
-    if (!res.ok) return { ok: false, error: userFacingError(body?.error, "The text receipt could not be sent. Please try again.") };
+    if (
+      !res.ok ||
+      body?.success !== true ||
+      typeof body.providerMessageId !== "string" ||
+      !body.providerMessageId
+    ) {
+      return {
+        ok: false,
+        error: userFacingError(
+          body?.error,
+          "SEZA could not confirm the SMS request. Please check the delivery status.",
+        ),
+      };
+    }
     return {
       ok: true,
       providerMessageId: body?.providerMessageId,
       alreadySent: body?.alreadySent,
     };
   } catch (err) {
-    if (queueOnNetworkFailure) return queueSms(args);
-    return { ok: false, error: userFacingError(err, "The text receipt could not be sent. Please try again.") };
+    if (queueOnNetworkFailure) return queueSms(payload);
+    return {
+      ok: false,
+      error: userFacingError(err, "The text receipt could not be sent. Please try again."),
+    };
   }
 }
 

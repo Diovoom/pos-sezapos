@@ -120,7 +120,9 @@ export const Route = createFileRoute("/api/public/pos/support-ticket")({
             return json({ error: "Support request could not be created. Please try again." }, 400);
           }
 
+          const noteId = crypto.randomUUID();
           const { error: noteError } = await admin.from("support_ticket_notes").insert({
+            id: noteId,
             ticket_id: ticket.id,
             author_id: callerId,
             author_email: profile.email || null,
@@ -157,6 +159,14 @@ export const Route = createFileRoute("/api/public/pos/support-ticket")({
             // Email is best-effort; the live support case is already stored.
           }
 
+          try {
+            const { notifyAdminSupportBestEffort } = await import("@/lib/admin/support-alerts.server");
+            await notifyAdminSupportBestEffort(admin, {
+              ticketId: ticket.id, eventId: noteId, ticketNumber: ticket.ticket_number,
+              kind: priority === "urgent" ? "urgent_case" : "live_chat",
+            });
+          } catch { /* the committed support case remains available */ }
+
           return json({ ok: true, id: ticket.id, ticketNumber: ticket.ticket_number });
         }
 
@@ -175,7 +185,9 @@ export const Route = createFileRoute("/api/public/pos/support-ticket")({
 
         const now = new Date().toISOString();
         const reopen = ["resolved", "closed"].includes(String(ticket.status)) || ticket.chat_status === "ended";
+        const noteId = crypto.randomUUID();
         const { error: noteError } = await admin.from("support_ticket_notes").insert({
+          id: noteId,
           ticket_id: ticketId,
           author_id: callerId,
           author_email: profile.email || null,
@@ -205,6 +217,13 @@ export const Route = createFileRoute("/api/public/pos/support-ticket")({
           console.error("[support] ticket update failed", { code: updateError.code });
           return json({ error: "Support request could not be updated. Please try again." }, 400);
         }
+
+        try {
+          const { notifyAdminSupportBestEffort } = await import("@/lib/admin/support-alerts.server");
+          await notifyAdminSupportBestEffort(admin, {
+            ticketId, eventId: noteId, ticketNumber: ticket.ticket_number, kind: "live_chat",
+          });
+        } catch { /* the committed support message remains available */ }
 
         return json({ ok: true, reopened: reopen });
       },

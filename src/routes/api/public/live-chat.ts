@@ -132,7 +132,9 @@ async function createPublicTicket(
 }
 
 async function insertVisitorMessage(admin: any, ticketId: string, name: string, message: string) {
+  const noteId = crypto.randomUUID();
   const enhanced = await admin.from("support_ticket_notes").insert({
+    id: noteId,
     ticket_id: ticketId,
     author_id: null,
     author_email: `${name} (website visitor)`,
@@ -140,9 +142,10 @@ async function insertVisitorMessage(admin: any, ticketId: string, name: string, 
     internal: false,
     sender_kind: "visitor",
   });
-  if (!enhanced.error) return;
+  if (!enhanced.error) return noteId;
 
   const fallback = await admin.from("support_ticket_notes").insert({
+    id: noteId,
     ticket_id: ticketId,
     author_id: null,
     author_email: `${name} (website visitor)`,
@@ -150,6 +153,7 @@ async function insertVisitorMessage(admin: any, ticketId: string, name: string, 
     internal: false,
   });
   if (fallback.error) throw fallback.error;
+  return noteId;
 }
 
 export const Route = createFileRoute("/api/public/live-chat")({
@@ -215,6 +219,7 @@ export const Route = createFileRoute("/api/public/live-chat")({
           const tokenHash = await hashValue(token);
           const now = new Date().toISOString();
           let ticket: any;
+          let noteId: string;
           try {
             ticket = await createPublicTicket(admin, {
               name,
@@ -224,7 +229,7 @@ export const Route = createFileRoute("/api/public/live-chat")({
               ipHash,
               now,
             });
-            await insertVisitorMessage(admin, ticket.id, name, message);
+            noteId = await insertVisitorMessage(admin, ticket.id, name, message);
           } catch {
             if (ticket?.id) await admin.from("support_tickets").delete().eq("id", ticket.id);
             return json(
@@ -232,6 +237,13 @@ export const Route = createFileRoute("/api/public/live-chat")({
               503,
             );
           }
+
+          try {
+            const { notifyAdminSupportBestEffort } = await import("@/lib/admin/support-alerts.server");
+            await notifyAdminSupportBestEffort(admin, {
+              ticketId: ticket.id, eventId: noteId, ticketNumber: ticket.ticket_number, kind: "live_chat",
+            });
+          } catch { /* the committed chat remains available */ }
 
           return json({
             ok: true,
@@ -277,8 +289,9 @@ export const Route = createFileRoute("/api/public/live-chat")({
           const message = clean(body.message, 3000);
           if (!message) return json({ error: "Write a message first." }, 400);
           const now = new Date().toISOString();
+          let noteId: string;
           try {
-            await insertVisitorMessage(
+            noteId = await insertVisitorMessage(
               admin,
               ticket.id,
               ticket.visitor_name || "Website visitor",
@@ -299,6 +312,12 @@ export const Route = createFileRoute("/api/public/live-chat")({
           if (enhancedUpdate.error) {
             await admin.from("support_tickets").update({ updated_at: now }).eq("id", ticket.id);
           }
+          try {
+            const { notifyAdminSupportBestEffort } = await import("@/lib/admin/support-alerts.server");
+            await notifyAdminSupportBestEffort(admin, {
+              ticketId: ticket.id, eventId: noteId, ticketNumber: ticket.ticket_number, kind: "live_chat",
+            });
+          } catch { /* the committed message remains available */ }
           return json({ ok: true, messages: await publicMessages(admin, ticket.id) });
         }
 

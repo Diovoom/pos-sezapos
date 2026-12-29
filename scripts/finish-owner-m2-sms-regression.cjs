@@ -120,11 +120,123 @@ function load(file,mocks={}) {
  });
  await test('server-side receipts keep legacy SMS fallback',()=>{
   const text=source('src/routes/api/sms/send.ts');
-  assert.ok(text.indexOf('"platform_sms_settings"')<text.indexOf('"sms_settings"'));
+  assert.ok(text.indexOf('readPlatformSmsConfig(admin)')<text.indexOf('"sms_settings"'));
   assert.match(text,/const settings = platformConfig \?\? storeConfig/);
   assert.match(text,/assertStoreFeature[\s\S]*feature: "sms_receipts"/);
   assert.match(text,/\.eq\("store_id", storeId\)/);
   assert.ok(!source('src/routes/_dashboard/settings.tsx').includes('SmsSettingsPanel'));
+ });
+ await test('platform SMS readiness comes only from safe database configuration, not arbitrary environment variables',async()=>{
+  const config=load('src/lib/sms/platform-config.server.ts');
+  const fixture={provider:'twilio',enabled:true,sender_id:'SEZA POS',credentials:{account_sid:'AC'+'a'.repeat(32),auth_token:'fixture-value',from_number:'+12025550123'}};
+  const read=async(result)=>config.readPlatformSmsConfig({from(table){
+    assert.equal(table,'platform_sms_settings');
+    return {select:()=>({eq:()=>({maybeSingle:async()=>result})})};
+  }});
+  assert.equal((await read({data:null})).status,'not_configured');
+  assert.equal((await read({data:{...fixture,enabled:false}})).status,'disabled');
+  assert.equal((await read({data:{...fixture,credentials:{...fixture.credentials,from_number:''}}})).status,'invalid');
+  assert.equal((await read({error:{code:'42501'}})).status,'unavailable');
+  assert.equal((await read({data:fixture})).status,'configured');
+  const health=source('src/routes/api/public/health.ts');
+  assert.match(health,/readPlatformSmsConfig\(supabaseAdmin\)\)\.status/);
+  assert.doesNotMatch(health,/process\.env\.TWILIO_/);
+ });
+ await test('Twilio uses verified numeric sending number and confirms only a valid accepted message ID',async()=>{
+  const api=load('src/lib/sms/providers.server.ts');
+  const fixture={to:'+12025550123',body:'Fixture only',senderId:'SEZA POS',credentials:{account_sid:'AC'+'a'.repeat(32),auth_token:'fixture-secret',from_number:'+12025550124'}};
+  const original=global.fetch, calls=[];
+  try{
+   global.fetch=async(url,options)=>{calls.push(options);return Response.json({sid:'SM'+'b'.repeat(32),status:'queued',body:'private'}, {status:201})};
+   const accepted=await api.sendViaProvider('twilio',fixture);
+   assert.deepEqual(accepted,{ok:true,providerMessageId:'SM'+'b'.repeat(32)});
+   assert.equal(new URLSearchParams(calls[0].body).get('From'),fixture.credentials.from_number);assert.ok(calls[0].signal);
+   global.fetch=async()=>Response.json({message:'secret/raw'});
+   const unknown=await api.sendViaProvider('twilio',fixture);assert.equal(unknown.ok,false);assert.equal(unknown.deliveryUnknown,true);
+   global.fetch=async()=>Response.json({message:'sensitive-provider-data',code:21610},{status:400});
+   const rejection=await api.sendViaProvider('twilio',fixture);assert.equal(rejection.ok,false);assert.match(rejection.error,/21610/);assert.doesNotMatch(JSON.stringify(rejection),/sensitive-provider-data/);
+   global.fetch=async()=>{throw Error('private URL and token')};
+   const ambiguous=await api.sendViaProvider('twilio',fixture);assert.equal(ambiguous.ok,false);assert.equal(ambiguous.deliveryUnknown,true);assert.doesNotMatch(JSON.stringify(ambiguous),/private URL/);
+  }finally{global.fetch=original}
+ });
+ await test('SMS client never treats HTTP 200 without provider acknowledgment as success',async()=>{
+  const original=global.fetch;
+  const api=load('src/lib/sms/send.ts',{
+   '@/integrations/supabase/client':{supabase:{auth:{getSession:async()=>({data:{session:{access_token:'fixture'}}})}}},
+   '@/lib/native':{isNativeMode:()=>false},'@/lib/offline/db':{},'@/lib/offline/useOnline':{isOnlineNow:()=>true},
+   '@/lib/errors/user-facing':{userFacingError:(_error,fallback)=>fallback}
+  });
+  const payload={to:'+12025550123',body:'fixture',saleId:'00000000-0000-4000-8000-000000000001'};
+  try{
+   global.fetch=async()=>Response.json({success:false});assert.equal((await api.sendSms(payload)).ok,false);
+   global.fetch=async()=>Response.json({success:true});assert.equal((await api.sendSms(payload)).ok,false);
+   global.fetch=async()=>Response.json({success:true,providerMessageId:'fixture-id',alreadySent:true});
+   assert.deepEqual(await api.sendSms(payload),{ok:true,providerMessageId:'fixture-id',alreadySent:true});
+  }finally{global.fetch=original}
+ });
+ await test('SMS delivery log allows server write claims only and keeps tenant read isolation in SQL',async()=>{
+  const {PGlite}=require('@electric-sql/pglite'),db=new PGlite();
+  try{
+   await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
+    create table sms_send_log(store_id text,idempotency_key text,status text);
+    alter table sms_send_log enable row level security;
+    create policy same_store_read on sms_send_log for select to authenticated using(store_id=current_setting('test.store',true));
+    create policy sms_send_log_insert_store on sms_send_log for insert to authenticated with check(true);
+    create policy sms_send_log_update_store on sms_send_log for update to authenticated using(true);
+    grant all on sms_send_log to authenticated,anon,service_role;
+    insert into sms_send_log values('A','fixture','pending'),('B','fixture','sent');`);
+   await db.exec(source('supabase/migrations/20261229035957_sms_log_server_write_only.sql'));
+   await db.exec("set role authenticated;select set_config('test.store','A',false)");
+   assert.deepEqual((await db.query("select store_id from sms_send_log")).rows,[{store_id:'A'}]);
+   await assert.rejects(db.exec("insert into sms_send_log values('A','forged','sent')"));
+   await assert.rejects(db.exec("update sms_send_log set status='sent'"));
+   await db.exec("reset role;set role service_role");
+   await assert.rejects(db.exec("insert into sms_send_log values('A','fixture','pending')"));
+   await db.exec("insert into sms_send_log values('A',null,'pending'),('A',null,'pending')");
+   await db.exec("update sms_send_log set status='sent' where store_id='A' and status='pending'");
+   assert.equal((await db.query("select status from sms_send_log where store_id='A'")).rows[0].status,'sent');
+  }finally{await db.close()}
+ });
+ await test('founder SMS test uses confirmed Auth phone, durable cap, saved config and redacted audit',async()=>{
+  function harness(options={}){
+   const sent=[],audits=[];let uses=0;
+   const fixture={provider:'twilio',enabled:true,credentials:{account_sid:'AC'+'a'.repeat(32),auth_token:'fixture-secret',from_number:'+12025550124'}};
+   const verified='12025550123';
+   const createServerFn=()=>{const fn={middleware:()=>fn,inputValidator:()=>fn,handler:handler=>handler};return fn};
+   const server={
+    from(table){
+     assert.equal(table,'audit_log');
+     return {insert:async row=>{audits.push(row);return {error:options.auditError&&row.action.endsWith('started')?{code:'42501'}:null}}};
+    },
+    rpc:async(name,args)=>{
+     assert.equal(name,'consume_api_rate_limit');assert.equal(args.p_limit,3);assert.equal(args.p_window_seconds,86400);
+     assert.match(args.p_key_hash,/^[a-f0-9]{64}$/);assert.doesNotMatch(args.p_key_hash,new RegExp(verified));
+     if(options.limitError)return {error:{code:'42501'}};
+     return {data:[{allowed:uses++<3}]};
+    }
+   };
+   const context={userId:'fixture-founder',supabase:{
+    from(table){assert.equal(table,'user_roles');return{select:()=>({eq:async()=>({data:[{role:options.role??'super_admin'}]})})}},
+    auth:{getUser:async()=>({data:{user:{id:'fixture-founder',email:options.email??'admin@sezapos.com',phone:verified,phone_confirmed_at:options.phoneConfirmed===false?null:'2026-01-01T00:00:00Z'}}})}
+   }};
+   const api=load('src/lib/admin/company-admin.functions.ts',{
+    '@tanstack/react-start':{createServerFn},'@/integrations/supabase/auth-middleware':{requireSupabaseAuth:{}},'@/lib/security/rate-limit':{authenticatedWriteRateLimit:{}},
+    '@/integrations/supabase/client.server':{supabaseAdmin:server},'@/lib/sms/platform-config.server':{readPlatformSmsConfig:async()=>({status:options.configStatus??'configured',settings:fixture})},
+    'node:crypto':require('node:crypto'),
+    '@/lib/sms/providers.server':{sendViaProvider:async(provider,args)=>{sent.push({provider,...args});return options.result??{ok:true,providerMessageId:'fixture-id'}}}
+   });
+   return {call:()=>api.adminSendSmsTest({context,data:{to:'+19999999999',body:'untrusted'}}),eligibility:()=>api.adminSmsTestEligibility({context}),sent,audits};
+  }
+  for(const options of [{role:'support_admin'},{email:'not-founder@example.test'},{phoneConfirmed:false},{configStatus:'disabled'},{configStatus:'not_configured'},{limitError:true},{auditError:true}]){
+   const h=harness(options);await assert.rejects(h.call());assert.equal(h.sent.length,0);
+  }
+  const h=harness();
+  assert.deepEqual(await h.eligibility(),{eligible:true,phoneVerified:true,providerReady:true});
+  for(let i=0;i<3;i++)assert.deepEqual(await h.call(),{status:'accepted'});await assert.rejects(h.call(),/limit reached/);
+  assert.equal(h.sent.length,3);assert.equal(h.sent[0].to,'+12025550123');assert.doesNotMatch(h.sent[0].body,/untrusted/);
+  assert.equal(h.audits.length,6);assert.doesNotMatch(JSON.stringify(h.audits),/fixture-secret|12025550123|12025550124|fixture-id/);
+  const rejected=harness({result:{ok:false,error:'sensitive'}});assert.deepEqual(await rejected.call(),{status:'failed'});assert.equal(rejected.audits.at(-1).details.status,'failed');
+  const ambiguous=harness({result:{ok:false,error:'unknown',deliveryUnknown:true}});assert.deepEqual(await ambiguous.call(),{status:'delivery_unknown'});assert.equal(ambiguous.audits.at(-1).details.status,'delivery_unknown');
  });
  await test('Stripe Account v2 missing livemode does not fabricate verification failure',()=>{
   const s=source('src/lib/stripe-reader-setup.server.ts');
