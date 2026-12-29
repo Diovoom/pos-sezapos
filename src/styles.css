@@ -342,22 +342,22 @@ html.owner-dashboard-web [role="alertdialog"] {
 .owner-setup button { white-space: normal; }
 
 
-/* Scroll-linked marketing brand; no timed transition fights finger scrolling. */
+/* The logo stays upright while its horizontal position follows page scroll. */
 .marketing-brand-mark {
-  transform: translateX(var(--brand-mark-x, 54px));
+  left: var(--brand-mark-x, 54px);
 }
 .marketing-brand-wordmark {
-  left: var(--brand-wordmark-x, 112px);
-  opacity: var(--brand-wordmark-opacity, 0);
-  transform: translateY(-50%);
+  left: 58px;
+  display: none;
+}
+.marketing-brand[data-brand-expanded="true"] .marketing-brand-wordmark {
+  display: flex;
 }
 @media (prefers-reduced-motion: reduce) {
-  .marketing-brand-mark,
-  .marketing-brand-icon {
-    transform: none;
+  .marketing-brand-mark {
+    left: 0;
   }
-  .marketing-brand-wordmark {
-    left: 58px;
-    opacity: 1;
+  .marketing-brand .marketing-brand-wordmark {
+    display: flex;
   }
 }
