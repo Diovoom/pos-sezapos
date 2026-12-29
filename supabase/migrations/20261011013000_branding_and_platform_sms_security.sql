@@ -7,6 +7,19 @@ ON CONFLICT (id) DO UPDATE SET
   file_size_limit = 2097152,
   allowed_mime_types = ARRAY['image/png', 'image/jpeg', 'image/webp'];
 
+-- Public object URLs remain readable, but listing and mutation require a
+-- store owner to be able to SELECT the corresponding storage.objects row.
+DROP POLICY IF EXISTS seza_branding_owner_select ON storage.objects;
+CREATE POLICY seza_branding_owner_select ON storage.objects
+  FOR SELECT TO authenticated USING (
+    bucket_id = 'store-branding'
+    AND split_part(name, '/', 1) = public.current_store_id()::text
+    AND EXISTS (SELECT 1 FROM public.user_roles ur
+      WHERE ur.user_id = auth.uid()
+        AND ur.store_id = public.current_store_id()
+        AND ur.role = 'owner'::public.app_role)
+  );
+
 DROP POLICY IF EXISTS seza_branding_owner_insert ON storage.objects;
 CREATE POLICY seza_branding_owner_insert ON storage.objects
   FOR INSERT TO authenticated WITH CHECK (

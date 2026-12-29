@@ -48,6 +48,66 @@ function load(file,mocks={}) {
   assert.match(sql,/split_part\(name, '\/', 1\) = public\.current_store_id\(\)::text/);
   assert.doesNotMatch(sql,/UPDATE storage\.buckets[\s\S]*product-images/);
  });
+ await test('branding and SMS migration enforces real tenant and server-only permissions',async()=>{
+  const { PGlite }=require('@electric-sql/pglite');
+  const db=new PGlite();
+  const a='00000000-0000-4000-8000-000000000001',b='00000000-0000-4000-8000-000000000002';
+  const owner='00000000-0000-4000-8000-000000000011',other='00000000-0000-4000-8000-000000000012',manager='00000000-0000-4000-8000-000000000013';
+  try {
+   await db.exec(`create role anon; create role authenticated; create role service_role bypassrls;
+    create schema auth; create schema storage;
+    create function auth.uid() returns uuid language sql stable as $$select nullif(current_setting('test.uid',true),'')::uuid$$;
+    create type app_role as enum ('owner','manager');
+    create table user_roles(user_id uuid,store_id uuid,role app_role);
+    create function current_store_id() returns uuid language sql stable as $$select store_id from public.user_roles where user_id=auth.uid()$$;
+    insert into user_roles values ('${owner}','${a}','owner'),('${other}','${b}','owner'),('${manager}','${a}','manager');
+    alter table user_roles enable row level security;
+    create policy read_self on user_roles for select to authenticated using (user_id=auth.uid());
+    create table stores(id uuid,logo_url text,receipt_logo_url text,name text);
+    insert into stores values ('${a}','https://example.test/legacy?token=old',null,'A');
+    create table sms_settings(store_id uuid,credentials jsonb);
+    insert into sms_settings values ('${a}','{"fixture":true}');
+    alter table sms_settings enable row level security;
+    create policy sms_settings_manage_store on sms_settings for all to authenticated using (true) with check (true);
+    create table storage.buckets(id text primary key,name text,public boolean,file_size_limit bigint,allowed_mime_types text[]);
+    insert into storage.buckets values ('product-images','product-images',false,null,null);
+    create table storage.objects(bucket_id text,name text);
+    alter table storage.objects enable row level security;
+    grant usage on schema auth,storage to anon,authenticated,service_role;
+    grant all on all tables in schema public,storage to anon,authenticated,service_role;`);
+   await db.exec(source('supabase/migrations/20261011013000_branding_and_platform_sms_security.sql'));
+   await db.exec("insert into platform_sms_settings(credentials) values ('{\"fixture\":true}')");
+   const as=async(id,role='authenticated')=>db.exec(`reset role; set role ${role}; select set_config('test.uid','${id}',false)`);
+   await as(owner);
+   await db.exec(`insert into storage.objects values ('store-branding','${a}/logo.png')`);
+   await assert.rejects(db.exec(`insert into storage.objects values ('store-branding','${b}/wrong.png')`));
+   assert.equal((await db.query('select name from storage.objects')).rows[0]?.name,a+'/logo.png');
+   assert.equal((await db.query(`update storage.objects set name='${a}/new.png' returning name`)).rows.length,1);
+   await assert.rejects(db.exec(`update storage.objects set name='${b}/wrong.png'`));
+   await as(other);
+   assert.equal((await db.query('select name from storage.objects')).rows.length,0);
+   assert.equal((await db.query('delete from storage.objects returning name')).rows.length,0);
+   await as(manager);
+   assert.equal((await db.query('select name from storage.objects')).rows.length,0);
+   await assert.rejects(db.exec(`insert into storage.objects values ('store-branding','${a}/manager.png')`));
+   await as(owner);
+   assert.equal((await db.query('delete from storage.objects returning name')).rows.length,1);
+   for(const [id,role] of [[owner,'authenticated'],[manager,'authenticated'],['','anon']]){
+    await as(id,role);
+    await assert.rejects(db.query('select credentials from sms_settings'));
+    await assert.rejects(db.query('select credentials from platform_sms_settings'));
+   }
+   await as(owner,'service_role');
+   assert.equal((await db.query('select credentials from sms_settings')).rows.length,1);
+   assert.equal((await db.query('select credentials from platform_sms_settings')).rows.length,1);
+   await db.exec("reset role; update stores set name='Renamed'");
+   assert.equal((await db.query('select logo_url from stores')).rows[0].logo_url,'https://example.test/legacy?token=old');
+   await assert.rejects(db.exec("update stores set logo_url='https://example.test/new?token=bad'"));
+   await db.exec("update stores set logo_url='https://example.test/logo.png'");
+   const buckets=(await db.query('select id,public from storage.buckets order by id')).rows;
+   assert.deepEqual(buckets,[{id:'product-images',public:false},{id:'store-branding',public:true}]);
+  }finally{await db.close()}
+ });
  await test('SMS secrets are denied to merchant roles and never returned by Admin GET',()=>{
   const sql=source('supabase/migrations/20261011013000_branding_and_platform_sms_security.sql');
   const admin=source('src/lib/admin/company-admin.functions.ts');
