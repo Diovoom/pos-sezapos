@@ -473,7 +473,7 @@ test('dashboard, Admin and POS hosts are fully excluded from robots crawling', (
   const tail = robots.slice(robots.indexOf('Account, Admin and POS hosts'));
   assert.doesNotMatch(tail, /Allow: \//);
 });
-test('marketing brand rolls with page scroll and reveals the wordmark without overlapping the mark', () => {
+test('marketing brand slides left without rotating and returns to the center', () => {
   const { brandMotion, brandScrollProgress } = load('src/lib/marketing-brand-motion.ts');
   assert.equal(brandScrollProgress(16), 0);
   assert.equal(brandScrollProgress(0), 0);
@@ -483,33 +483,31 @@ test('marketing brand rolls with page scroll and reveals the wordmark without ov
   assert.equal(brandScrollProgress(NaN), 0);
   const atTop = brandMotion(0);
   const full = brandMotion(1);
+  assert.deepEqual(atTop, { markX: 54, wordmarkVisible: false });
   assert.equal(atTop.markX + 24, 78);
-  assert.equal(atTop.wordmarkOpacity, 0);
-  assert.equal(full.markX, 0);
-  assert.equal(full.rotation, -360);
-  assert.equal(full.wordmarkX, 58);
-  assert.equal(full.wordmarkOpacity, 1);
+  assert.deepEqual(full, { markX: 0, wordmarkVisible: true });
   for (let i = 0; i <= 120; i++) {
     const p = i / 120;
     const motion = brandMotion(p);
-    assert.ok(motion.wordmarkX - motion.markX >= 58 - 1e-8);
-    assert.ok(motion.wordmarkOpacity >= 0 && motion.wordmarkOpacity <= 1);
-    if (motion.wordmarkOpacity > 0) assert.ok(156 - motion.wordmarkX >= 79);
+    assert.ok(Math.abs(motion.markX - 54 * (1 - p)) < 1e-8);
+    assert.equal(motion.wordmarkVisible, i === 120);
   }
   assert.deepEqual(brandMotion(brandScrollProgress(-60)), brandMotion(0.5));
   assert.deepEqual(brandMotion(brandScrollProgress(0)), atTop);
   const shell = source('src/components/marketing/MarketingShell.tsx');
   assert.match(shell, /getBoundingClientRect\(\)\.top/);
   assert.match(shell, /pathname === "\/" \? homeScrollProgress : 1/);
-  // Rotate the vector artwork, not the square PNG or outer SVG viewport.
   const brand = shell.slice(shell.indexOf('function MorphingBrand'), shell.indexOf('export function MarketingShell'));
   assert.match(brand, /<svg viewBox="0 0 512 512"/);
-  assert.match(brand, /<g className="marketing-brand-icon" transform=\{\x60rotate\(\$\{motion\.rotation\} 256 256\)\x60\}/);
+  assert.match(brand, /<g className="marketing-brand-icon">/);
   assert.match(brand, /<path\s+fill="#0254e4"\s+d="M/);
-  assert.doesNotMatch(brand, /<Logo|<img|<image|<rect|background/);
+  assert.match(brand, /data-brand-expanded=\{motion\.wordmarkVisible\}/);
+  assert.doesNotMatch(brand, /rotate\(|rotation|<Logo|<img|<image|<rect/);
   const css = source('src/styles.css');
-  assert.doesNotMatch(css, /\.marketing-brand-icon\s*\{\s*transform: rotate/);
-  assert.match(css, /prefers-reduced-motion: reduce[\s\S]*?marketing-brand-icon[\s\S]*?transform: none/);
+  assert.match(css, /\.marketing-brand-mark\s*\{\s*left: var\(--brand-mark-x, 54px\)/);
+  assert.match(css, /\.marketing-brand-wordmark\s*\{\s*left: 58px;\s*display: none/);
+  assert.match(css, /\[data-brand-expanded="true"\] \.marketing-brand-wordmark\s*\{\s*display: flex/);
+  assert.match(css, /prefers-reduced-motion: reduce[\s\S]*?marketing-brand-mark[\s\S]*?left: 0/);
 });
 test('public trial buttons leave marketing for owner signup, preserving each selected plan', () => {
   for (const file of ['src/routes/pricing.tsx', 'src/routes/features.tsx', 'src/routes/industries.tsx']) {
