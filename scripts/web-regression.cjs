@@ -473,6 +473,37 @@ test('dashboard, Admin and POS hosts are fully excluded from robots crawling', (
   const tail = robots.slice(robots.indexOf('Account, Admin and POS hosts'));
   assert.doesNotMatch(tail, /Allow: \//);
 });
+test('marketing brand rolls with page scroll and reveals the wordmark without overlapping the mark', () => {
+  const { brandMotion, brandScrollProgress } = load('src/lib/marketing-brand-motion.ts');
+  assert.equal(brandScrollProgress(16), 0);
+  assert.equal(brandScrollProgress(0), 0);
+  assert.equal(brandScrollProgress(-60), 0.5);
+  assert.equal(brandScrollProgress(-120), 1);
+  assert.equal(brandScrollProgress(-900), 1);
+  assert.equal(brandScrollProgress(NaN), 0);
+  const atTop = brandMotion(0);
+  const full = brandMotion(1);
+  assert.equal(atTop.markX + 24, 78);
+  assert.equal(atTop.wordmarkOpacity, 0);
+  assert.equal(full.markX, 0);
+  assert.equal(full.rotation, -360);
+  assert.equal(full.wordmarkX, 58);
+  assert.equal(full.wordmarkOpacity, 1);
+  for (let i = 0; i <= 120; i++) {
+    const p = i / 120;
+    const motion = brandMotion(p);
+    assert.ok(motion.wordmarkX - motion.markX >= 58 - 1e-8);
+    assert.ok(motion.wordmarkOpacity >= 0 && motion.wordmarkOpacity <= 1);
+    if (motion.wordmarkOpacity > 0) assert.ok(156 - motion.wordmarkX >= 79);
+  }
+  assert.deepEqual(brandMotion(brandScrollProgress(-60)), brandMotion(0.5));
+  assert.deepEqual(brandMotion(brandScrollProgress(0)), atTop);
+  const shell = source('src/components/marketing/MarketingShell.tsx');
+  assert.match(shell, /getBoundingClientRect\(\)\.top/);
+  assert.match(shell, /pathname === "\/" \? homeScrollProgress : 1/);
+  const css = source('src/styles.css');
+  assert.match(css, /prefers-reduced-motion: reduce[\s\S]*?marketing-brand-icon[\s\S]*?transform: none/);
+});
 test('public trial buttons leave marketing for owner signup, preserving each selected plan', () => {
   for (const file of ['src/routes/pricing.tsx', 'src/routes/features.tsx', 'src/routes/industries.tsx']) {
     const h = ui(file);

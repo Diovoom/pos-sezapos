@@ -1,5 +1,12 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { useEffect, useLayoutEffect, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type ReactNode,
+} from "react";
 import {
   ArrowUpRight,
   ArrowLeft,
@@ -25,6 +32,7 @@ import { CookieConsent, OPEN_COOKIE_SETTINGS_EVENT } from "@/components/marketin
 import { SocialLinks } from "@/components/marketing/SocialLinks";
 import { WebsiteLiveChat, openWebsiteLiveChat } from "@/components/marketing/WebsiteLiveChat";
 import { cn } from "@/lib/utils";
+import { brandMotion, brandScrollProgress } from "@/lib/marketing-brand-motion";
 
 type NavItem = { to: string; label: string; description?: string };
 
@@ -112,24 +120,30 @@ function MenuGlyph({ open }: { open: boolean }) {
 }
 
 function MorphingBrand({ progress }: { progress: number }) {
+  const motion = brandMotion(progress);
   return (
     <a
       href={marketingUrl("/")}
       aria-label="SEZA POS home"
-      className="group relative block h-12 w-[156px] self-center"
+      className="marketing-brand group relative block h-12 w-[156px] shrink-0 self-center overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+      style={
+        {
+          "--brand-mark-x": `${motion.markX}px`,
+          "--brand-roll": `${motion.rotation}deg`,
+          "--brand-wordmark-x": `${motion.wordmarkX}px`,
+          "--brand-wordmark-opacity": motion.wordmarkOpacity,
+        } as CSSProperties
+      }
     >
       <span
-        className="absolute top-0 grid size-12 place-items-center"
-        style={{ transform: `translateX(${54 * (1 - progress)}px)` }}
+        className="marketing-brand-mark absolute top-0 grid size-12 place-items-center"
+        aria-hidden="true"
       >
-        <Logo className="size-9" alt="" />
+        <Logo className="marketing-brand-icon size-9" alt="" />
       </span>
       <span
-        className="absolute left-[58px] top-1/2 whitespace-nowrap text-[16px] font-black tracking-[-0.035em] text-slate-950 dark:text-white"
-        style={{
-          opacity: progress,
-          transform: `translateY(-50%) translateX(${10 * (1 - progress)}px)`,
-        }}
+        className="marketing-brand-wordmark absolute top-1/2 whitespace-nowrap text-[16px] font-black tracking-[-0.035em] text-foreground"
+        aria-hidden="true"
       >
         SEZA POS
       </span>
@@ -142,9 +156,10 @@ export function MarketingShell({ children }: { children: ReactNode }) {
   const pathname = useRouterState({ select: (state) => state.location.pathname });
   const [mobileOpen, setMobileOpen] = useState(false);
   const [homeScrollProgress, setHomeScrollProgress] = useState(0);
+  const shellRef = useRef<HTMLDivElement>(null);
   const [salesOpen, setSalesOpen] = useState(false);
 
-  useEffect(() => {
+  useBrowserLayoutEffect(() => {
     if (pathname !== "/") {
       setHomeScrollProgress(1);
       return;
@@ -153,12 +168,11 @@ export function MarketingShell({ children }: { children: ReactNode }) {
     let frame = 0;
     const update = () => {
       frame = 0;
-      const top = Math.max(
-        window.scrollY || 0,
-        document.documentElement.scrollTop || 0,
-        document.body.scrollTop || 0,
+      // Measure the actual page movement, not a nested scroll container's scrollTop.
+      // This also works when mobile Safari scrolls the body or visual viewport.
+      setHomeScrollProgress(
+        brandScrollProgress(shellRef.current?.getBoundingClientRect().top ?? 0),
       );
-      setHomeScrollProgress(Math.min(1, Math.max(0, top / 120)));
     };
     const schedule = () => {
       if (!frame) frame = window.requestAnimationFrame(update);
@@ -168,12 +182,16 @@ export function MarketingShell({ children }: { children: ReactNode }) {
     window.addEventListener("scroll", schedule, { passive: true });
     document.addEventListener("scroll", schedule, { passive: true, capture: true });
     window.visualViewport?.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    window.visualViewport?.addEventListener("resize", schedule, { passive: true });
 
     return () => {
       if (frame) window.cancelAnimationFrame(frame);
       window.removeEventListener("scroll", schedule);
       document.removeEventListener("scroll", schedule, true);
       window.visualViewport?.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      window.visualViewport?.removeEventListener("resize", schedule);
     };
   }, [pathname]);
 
@@ -213,9 +231,9 @@ export function MarketingShell({ children }: { children: ReactNode }) {
   };
 
   return (
-    <div className="min-h-screen bg-background text-foreground">
+    <div ref={shellRef} className="min-h-screen bg-background text-foreground">
       <header className="sticky top-0 z-[70] border-b border-slate-200 bg-white dark:border-white/10 dark:bg-slate-950">
-        <div className="mx-auto grid h-[76px] max-w-7xl grid-cols-[76px_minmax(0,1fr)_76px] items-center px-2 sm:px-6 lg:grid-cols-[1fr_auto_1fr] lg:gap-3 lg:px-8">
+        <div className="mx-auto grid h-[76px] max-w-7xl grid-cols-[56px_minmax(0,1fr)_56px] items-center px-2 sm:px-6 lg:grid-cols-[1fr_auto_1fr] lg:gap-3 lg:px-8">
           <div className="flex min-w-0 items-center justify-start">
             {pathname === "/" ? (
               <button
@@ -268,15 +286,11 @@ export function MarketingShell({ children }: { children: ReactNode }) {
           </div>
 
           <div className="flex min-w-0 items-center justify-center">
-            <MorphingBrand progress={homeScrollProgress} />
+            <MorphingBrand progress={pathname === "/" ? homeScrollProgress : 1} />
           </div>
 
           <div className="flex items-center justify-end gap-2">
-            <Button
-              asChild
-              size="sm"
-              className="hidden rounded-lg px-5 lg:inline-flex"
-            >
+            <Button asChild size="sm" className="hidden rounded-lg px-5 lg:inline-flex">
               <a href={dashboardUrl("/dashboard")}>Login</a>
             </Button>
 

@@ -340,3 +340,27 @@ html.owner-dashboard-web [role="alertdialog"] {
 .owner-setup input, .owner-setup textarea, .owner-setup [role="combobox"] { min-width: 0; max-width: 100%; }
 .owner-setup p, .owner-setup button, .owner-setup span { overflow-wrap: anywhere; }
 .owner-setup button { white-space: normal; }
+
+
+/* Scroll-linked marketing brand; no timed transition fights finger scrolling. */
+.marketing-brand-mark {
+  transform: translateX(var(--brand-mark-x, 54px));
+}
+.marketing-brand-icon {
+  transform: rotate(var(--brand-roll, 0deg));
+}
+.marketing-brand-wordmark {
+  left: var(--brand-wordmark-x, 112px);
+  opacity: var(--brand-wordmark-opacity, 0);
+  transform: translateY(-50%);
+}
+@media (prefers-reduced-motion: reduce) {
+  .marketing-brand-mark,
+  .marketing-brand-icon {
+    transform: none;
+  }
+  .marketing-brand-wordmark {
+    left: 58px;
+    opacity: 1;
+  }
+}
