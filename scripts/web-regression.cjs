@@ -501,7 +501,14 @@ test('marketing brand rolls with page scroll and reveals the wordmark without ov
   const shell = source('src/components/marketing/MarketingShell.tsx');
   assert.match(shell, /getBoundingClientRect\(\)\.top/);
   assert.match(shell, /pathname === "\/" \? homeScrollProgress : 1/);
+  // Rotate the vector artwork, not the square PNG or outer SVG viewport.
+  const brand = shell.slice(shell.indexOf('function MorphingBrand'), shell.indexOf('export function MarketingShell'));
+  assert.match(brand, /<svg viewBox="0 0 512 512"/);
+  assert.match(brand, /<g className="marketing-brand-icon" transform=\{\x60rotate\(\$\{motion\.rotation\} 256 256\)\x60\}/);
+  assert.match(brand, /<path\s+fill="#0254e4"\s+d="M/);
+  assert.doesNotMatch(brand, /<Logo|<img|<image|<rect|background/);
   const css = source('src/styles.css');
+  assert.doesNotMatch(css, /\.marketing-brand-icon\s*\{\s*transform: rotate/);
   assert.match(css, /prefers-reduced-motion: reduce[\s\S]*?marketing-brand-icon[\s\S]*?transform: none/);
 });
 test('public trial buttons leave marketing for owner signup, preserving each selected plan', () => {

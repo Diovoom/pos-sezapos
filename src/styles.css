@@ -346,9 +346,6 @@ html.owner-dashboard-web [role="alertdialog"] {
 .marketing-brand-mark {
   transform: translateX(var(--brand-mark-x, 54px));
 }
-.marketing-brand-icon {
-  transform: rotate(var(--brand-roll, 0deg));
-}
 .marketing-brand-wordmark {
   left: var(--brand-wordmark-x, 112px);
   opacity: var(--brand-wordmark-opacity, 0);
