@@ -477,7 +477,6 @@ function AdminTeamPage() {
                   <SelectContent>
                     <SelectItem value="invited">Invited</SelectItem>
                     <SelectItem value="active">Active</SelectItem>
-                    <SelectItem value="inactive">Inactive</SelectItem>
                   </SelectContent>
                 </Select>
               </Field>

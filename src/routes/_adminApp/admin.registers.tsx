@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
@@ -16,19 +17,24 @@ export const Route = createFileRoute("/_adminApp/admin/registers")({
 });
 
 function RegistersPage() {
-  const { data: perms } = useAdminPermissions();
+  const permissionQuery = useAdminPermissions();
+  const perms = permissionQuery.data;
   const canView = perms?.hasAny(["devices.view"]) ?? false;
   const [q, setQ] = useState("");
   const [status, setStatus] = useState("all");
   const [page, setPage] = useState(1);
-  const { data, isLoading } = useQuery({
+  const { data, isLoading, isError, refetch } = useQuery({
     queryKey: ["admin", "registers", q, status, page],
     queryFn: () => adminListPairedDevices({ data: { q, status, page, pageSize: 25 } }),
     enabled: canView,
     refetchInterval: 60_000,
   });
 
-  if (perms && !canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
+  if (permissionQuery.isError) return <AdminQueryFailure label="Admin permissions" retry={permissionQuery.refetch} />;
+  if (!perms) return <p role="status" className="text-sm text-muted-foreground">Checking access…</p>;
+  if (!canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
+
+  if (isError) return <AdminQueryFailure label="POS registers" retry={refetch} />;
 
   return (
     <div className="space-y-6">

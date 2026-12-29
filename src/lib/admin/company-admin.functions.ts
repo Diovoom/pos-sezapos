@@ -264,7 +264,7 @@ async function companyStaffRows(supabaseAdmin: any) {
         .from("profiles")
         .select("id, full_name, email, phone, avatar_url, status, created_at")
         .in("id", userIds),
-      { data: [], error: null } as any,
+      { data: [], error: { message: "Company staff data unavailable" } } as any,
     ),
     readOptionalStaffProfiles(supabaseAdmin, userIds),
     withTimeout(
@@ -273,7 +273,7 @@ async function companyStaffRows(supabaseAdmin: any) {
         .select("assigned_admin_id")
         .in("assigned_admin_id", userIds)
         .not("status", "in", "(resolved,closed)"),
-      { data: [], error: null } as any,
+      { data: [], error: { message: "Company staff data unavailable" } } as any,
     ),
     withTimeout(
       supabaseAdmin
@@ -282,10 +282,11 @@ async function companyStaffRows(supabaseAdmin: any) {
         .in("actor_id", userIds)
         .order("created_at", { ascending: false })
         .limit(500),
-      { data: [], error: null } as any,
+      { data: [], error: { message: "Company staff data unavailable" } } as any,
     ),
   ]);
 
+  if (profilesResult.error || activeCasesResult.error || auditsResult.error) throw new Error("Could not load current company staff details. Try again.");
   const profiles = [...(profilesResult.data ?? [])];
   const existingIds = new Set(profiles.map((profile: any) => profile.id));
   const missingIds = userIds.filter((id) => !existingIds.has(id));
@@ -293,7 +294,10 @@ async function companyStaffRows(supabaseAdmin: any) {
     const recovered = await Promise.all(
       missingIds.map(async (id) => {
         try {
-          return await ensureAdminProfile(supabaseAdmin, id);
+          const result = await supabaseAdmin.auth.admin.getUserById(id);
+          const user = result.data?.user;
+          if (result.error || !user) return null;
+          return { id, email: user.email, full_name: user.user_metadata?.full_name ?? user.email, status: "unknown" };
         } catch {
           return null;
         }
@@ -332,7 +336,7 @@ async function companyStaffRows(supabaseAdmin: any) {
         full_name: profile.full_name || profile.email || (founder ? "Dave Marcelin" : "SEZA Staff"),
         email: profile.email ?? null,
         avatar_url: profile.avatar_url ?? null,
-        account_status: profile.status ?? "active",
+        account_status: profile.status ?? "unknown",
         title: founder ? "Founder & CEO" : (meta.title ?? null),
         department: founder ? "Executive" : (meta.department ?? "Operations"),
         employment_status: founder ? "active" : (meta.employment_status ?? "active"),
@@ -352,21 +356,22 @@ async function companyStaffRows(supabaseAdmin: any) {
 }
 
 async function loadTrialConversionRows(supabaseAdmin: any) {
-  const { data: payments, error } = await (supabaseAdmin.from as any)("merchant_billing_payments")
-    .select("*")
+  const { data: payments, error, count } = await (supabaseAdmin.from as any)("merchant_billing_payments")
+    .select("*", { count: "exact" })
     .in("status", ["paid", "succeeded"])
     .gt("amount_paid_cents", 0)
     .not("stripe_subscription_id", "is", null)
     .order("occurred_at", { ascending: true })
     .limit(10000);
   if (error) throw new Error(error.message);
+  if (typeof count !== "number" || count > (payments ?? []).length) throw new Error("Conversion history is incomplete. No partial revenue total was reported.");
 
   const paymentStoreIds = Array.from(
     new Set((payments ?? []).map((payment: any) => payment.store_id).filter(Boolean)),
   );
   if (!paymentStoreIds.length) return [];
 
-  const [{ data: stores }, { data: subscriptions }] = await Promise.all([
+  const [{ data: stores, error: storeError }, { data: subscriptions, error: subscriptionError }] = await Promise.all([
     supabaseAdmin
       .from("stores")
       .select("id,name,email,plan_tier,plan_status,trial_ends_at,created_at")
@@ -380,11 +385,13 @@ async function loadTrialConversionRows(supabaseAdmin: any) {
       .order("created_at", { ascending: false }),
   ]);
 
+  if (storeError || subscriptionError) throw new Error("Could not load conversion merchant details.");
   const storeMap = new Map((stores ?? []).map((store: any) => [store.id, store]));
   const subscriptionMap = new Map<string, any>();
   for (const subscription of subscriptions ?? []) {
-    if (subscription.store_id && !subscriptionMap.has(subscription.store_id)) {
-      subscriptionMap.set(subscription.store_id, subscription);
+    const key = `${subscription.store_id}:${subscription.environment}`;
+    if (subscription.store_id && !subscriptionMap.has(key)) {
+      subscriptionMap.set(key, subscription);
     }
   }
 
@@ -393,19 +400,20 @@ async function loadTrialConversionRows(supabaseAdmin: any) {
   const firstQualifiedPayment = new Map<string, any>();
   for (const payment of payments ?? []) {
     const storeId = payment.store_id as string | null;
-    if (!storeId || firstQualifiedPayment.has(storeId)) continue;
+    const key = `${storeId}:${payment.environment}`;
+    if (!storeId || firstQualifiedPayment.has(key)) continue;
     const store: any = storeMap.get(storeId);
     if (!store?.trial_ends_at) continue;
     const paidAt = payment.paid_at ?? payment.occurred_at;
     if (!paidAt) continue;
     if (new Date(paidAt).getTime() < new Date(store.trial_ends_at).getTime()) continue;
-    firstQualifiedPayment.set(storeId, payment);
+    firstQualifiedPayment.set(key, payment);
   }
 
-  return Array.from(firstQualifiedPayment.entries()).map(([storeId, payment]) => ({
-    store_id: storeId,
-    store: storeMap.get(storeId) ?? null,
-    subscription: subscriptionMap.get(storeId) ?? null,
+  return Array.from(firstQualifiedPayment.entries()).map(([key, payment]) => ({
+    store_id: payment.store_id,
+    store: storeMap.get(payment.store_id) ?? null,
+    subscription: subscriptionMap.get(key) ?? null,
     first_payment: payment,
     converted_at: payment.paid_at ?? payment.occurred_at,
     amount_cents: Number(payment.amount_paid_cents ?? 0),
@@ -425,8 +433,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
     const thirtyDaysAgo = new Date(Date.now() - 30 * 86400_000).toISOString();
 
     const safe = <T>(promise: PromiseLike<T>, fallback: T) => withTimeout(promise, fallback, 8000);
-    const emptyCount = { count: 0, data: [], error: null } as any;
-    const emptyRows = { data: [], error: null } as any;
+    const emptyCount = { count: null, data: [], error: { message: "Metric unavailable" } } as any;
+    const emptyRows = { data: [], error: { message: "Metric unavailable" } } as any;
 
     const [
       businesses,
@@ -505,6 +513,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
       safe(
         (supabaseAdmin.from as any)("merchant_billing_payments")
           .select("amount_paid_cents,status", { count: "exact" })
+          .eq("environment", "live")
+          .eq("currency", "usd")
           .in("status", ["paid", "succeeded"])
           .gte("occurred_at", monthStart.toISOString())
           .limit(1000),
@@ -512,7 +522,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
       ),
       safe(
         (supabaseAdmin.from as any)("merchant_billing_payments")
-          .select("store_id")
+          .select("store_id", { count: "exact" })
+          .eq("environment", "live")
           .in("status", ["paid", "succeeded"])
           .eq("billing_reason", "subscription_create")
           .gte("occurred_at", thirtyDaysAgo)
@@ -538,7 +549,22 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
       ),
     ]);
 
+    const unavailable: string[] = [];
+    const requiredCounts: Record<string, any> = {
+      businesses, active, trialing: trials, past_due: pastDue, registers,
+      offline_registers: offlineRegisters, open_cases: openCases, urgent_cases: urgentCases, active_chats: activeChats,
+      payments_this_month: paidThisMonth,
+    };
+    for (const [key, result] of Object.entries(requiredCounts)) {
+      if (result.error || typeof result.count !== "number") unavailable.push(key);
+    }
     const paidRows = paidThisMonth.data ?? [];
+    if (paidThisMonth.error || typeof paidThisMonth.count !== "number" || paidThisMonth.count > paidRows.length)
+      unavailable.push("payment_volume_cents");
+    if (conversions.error || typeof conversions.count !== "number" || conversions.count > (conversions.data ?? []).length)
+      unavailable.push("conversions_30d");
+    if (recentCases.error) unavailable.push("recent_cases");
+    if (recentPayments.error) unavailable.push("recent_payments");
     const paymentVolumeCents = paidRows.reduce(
       (sum: number, row: any) => sum + Number(row.amount_paid_cents ?? 0),
       0,
@@ -560,6 +586,7 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
         supabaseAdmin.from("stores").select("id,name").in("id", storeIds),
         emptyRows,
       );
+      if (storesResult.error) unavailable.push("store_names");
       for (const store of storesResult.data ?? []) storeMap.set(store.id, store.name);
     }
 
@@ -589,9 +616,8 @@ export const adminOperationsOverview = createServerFn({ method: "GET" })
         ...row,
         store_name: storeMap.get(row.store_id) ?? null,
       })),
-      partial: [businesses, active, trials, pastDue, registers, openCases].some(
-        (result: any) => result.error,
-      ),
+      unavailable,
+      partial: unavailable.length > 0,
       generated_at: new Date().toISOString(),
     };
   });
@@ -635,6 +661,10 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     }
 
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
+    const { data: existing, error: lookupError } = await supabaseAdmin
+      .from("profiles").select("id").eq("email", email).maybeSingle();
+    if (lookupError) throw new Error("Could not verify whether this email already has an account.");
+    if (existing) throw new Error("This email already has a SEZA or merchant account. Use a new company staff email.");
     const { data: invite, error } = await supabaseAdmin.auth.admin.inviteUserByEmail(email, {
       data: { full_name: fullName, platform_staff: true, seza_company_staff: true },
       redirectTo: `${process.env.APP_URL ?? "https://admin.sezapos.com"}/admin/auth`,
@@ -643,7 +673,13 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     const userId = invite.user?.id;
     if (!userId) throw new Error("Invite did not return a user");
 
-    await supabaseAdmin.from("profiles").upsert(
+    const [previousRoles, invitedProfile] = await Promise.all([
+      supabaseAdmin.from("user_roles").select("role,store_id").eq("user_id", userId),
+      supabaseAdmin.from("profiles").select("store_id").eq("id", userId).maybeSingle(),
+    ]);
+    if (previousRoles.error || invitedProfile.error || invitedProfile.data?.store_id != null || (previousRoles.data ?? []).length > 0)
+      throw new Error("Invitation created, but account role setup needs review. Existing roles and merchant profiles were not changed.");
+    const profileSave = await supabaseAdmin.from("profiles").upsert(
       {
         id: userId,
         email,
@@ -653,11 +689,7 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
       { onConflict: "id" },
     );
 
-    await supabaseAdmin
-      .from("user_roles")
-      .delete()
-      .eq("user_id", userId)
-      .in("role", COMPANY_ROLES as unknown as any);
+    if (profileSave.error) throw new Error("Invitation created, but profile setup failed. Check staff access before retrying.");
     const { error: roleError } = await supabaseAdmin.from("user_roles").insert({
       user_id: userId,
       role: role as any,
@@ -665,12 +697,14 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     });
     if (roleError) throw new Error(roleError.message);
 
-    await upsertOptionalStaffProfile(supabaseAdmin, {
+    const staffSaved = await upsertOptionalStaffProfile(supabaseAdmin, {
       user_id: userId,
       title: cleanText(data.title, 160) || null,
       department: cleanText(data.department, 120) || "Operations",
       employment_status: "invited",
     });
+
+    if (!staffSaved) throw new Error("Invitation created but staff metadata was not saved. Refresh before retrying.");
 
     await audit(supabaseAdmin, context, identity, {
       action: "admin.staff.invite",
@@ -680,6 +714,19 @@ export const adminInviteCompanyStaff = createServerFn({ method: "POST" })
     });
     return { ok: true };
   });
+
+async function verifiedCompanyStaffTarget(admin: any, userId: string) {
+  const [{ data: profile, error: profileError }, { data: roles, error: roleError }] = await Promise.all([
+    admin.from("profiles").select("id,email,full_name,phone,store_id,status").eq("id", userId).maybeSingle(),
+    admin.from("user_roles").select("role,store_id").eq("user_id", userId),
+  ]);
+  if (profileError || roleError) throw new Error("Could not verify target staff identity.");
+  const platform = (roles ?? []).filter((row: any) => (COMPANY_ROLES as readonly string[]).includes(row.role) && row.store_id == null);
+  if (!profile || profile.store_id != null || !platform.length || platform.length !== (roles ?? []).length) {
+    throw new Error("Only a verified SEZA company staff account can be managed here.");
+  }
+  return { profile, platformRoles: platform.map((row: any) => String(row.role)) as string[] };
+}
 
 export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
   .middleware([requireSupabaseAuth, authenticatedWriteRateLimit])
@@ -700,8 +747,19 @@ export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
     const reason = requireReason(data.reason);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
 
-    const target = await ensureAdminProfile(supabaseAdmin, data.userId);
+    const { profile: target, platformRoles } = await verifiedCompanyStaffTarget(supabaseAdmin, data.userId);
     const isFounder = String(target.email ?? "").toLowerCase() === FOUNDER_EMAIL;
+    if (data.employmentStatus !== undefined && data.employmentStatus !== "active" && data.employmentStatus !== "invited") {
+      throw new Error("Use Deactivate staff to revoke access. Changing a label cannot deactivate an account.");
+    }
+    if (isFounder && data.employmentStatus !== undefined && data.employmentStatus !== "active")
+      throw new Error("The founder account cannot be deactivated");
+    if (data.role !== undefined) {
+      if (isFounder || !(COMPANY_ROLES as readonly string[]).includes(data.role) || data.role === "super_admin")
+        throw new Error("Choose a valid non-founder staff role.");
+      if (platformRoles.length !== 1) throw new Error("Staff role conflict. Resolve the existing roles before changing access.");
+    }
+
 
     const profilePatch: Record<string, unknown> = {};
     if (data.fullName !== undefined)
@@ -729,11 +787,11 @@ export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
     }
     if (data.phone !== undefined) staffPatch.phone = cleanText(data.phone, 80) || null;
     if (Object.keys(staffPatch).length) {
-      await upsertOptionalStaffProfile(supabaseAdmin, { user_id: data.userId, ...staffPatch });
+      const staffSaved = await upsertOptionalStaffProfile(supabaseAdmin, { user_id: data.userId, ...staffPatch });
+      if (!staffSaved) throw new Error("Staff metadata was not saved. Refresh before retrying.");
       if (data.employmentStatus === "active" && !isFounder) {
-        await supabaseAdmin.auth.admin
-          .updateUserById(data.userId, { ban_duration: "none" })
-          .catch(() => undefined);
+        const activation = await supabaseAdmin.auth.admin.updateUserById(data.userId, { ban_duration: "none" });
+        if (activation.error) throw new Error("Staff details saved but account activation failed. Refresh before retrying.");
       }
     }
 
@@ -745,17 +803,14 @@ export const adminUpdateCompanyStaff = createServerFn({ method: "POST" })
       ) {
         throw new Error("Choose a valid staff role");
       }
-      await supabaseAdmin
-        .from("user_roles")
-        .delete()
-        .eq("user_id", data.userId)
-        .in("role", COMPANY_ROLES as unknown as any);
-      const { error } = await supabaseAdmin.from("user_roles").insert({
-        user_id: data.userId,
-        role: data.role as any,
-        store_id: null,
-      });
-      if (error) throw new Error(error.message);
+      if (platformRoles[0] !== data.role) {
+        const changed = await supabaseAdmin.from("user_roles")
+          .update({ role: data.role as any })
+          .eq("user_id", data.userId).eq("role", platformRoles[0] as any).is("store_id", null)
+          .select("role");
+        if (changed.error || changed.data?.length !== 1)
+          throw new Error("Role was not confirmed. Refresh staff access before retrying.");
+      }
     }
 
     await audit(supabaseAdmin, context, identity, {
@@ -774,7 +829,7 @@ export const adminDeactivateCompanyStaff = createServerFn({ method: "POST" })
     const identity = await ensureFounder(context);
     const reason = requireReason(data.reason);
     const { supabaseAdmin } = await import("@/integrations/supabase/client.server");
-    const target = await ensureAdminProfile(supabaseAdmin, data.userId);
+    const { profile: target } = await verifiedCompanyStaffTarget(supabaseAdmin, data.userId);
     if (
       String(target.email ?? "").toLowerCase() === FOUNDER_EMAIL ||
       data.userId === context.userId
@@ -782,18 +837,18 @@ export const adminDeactivateCompanyStaff = createServerFn({ method: "POST" })
       throw new Error("The founder account cannot be deactivated");
     }
 
-    await supabaseAdmin
+    const revoked = await supabaseAdmin
       .from("user_roles")
       .delete()
       .eq("user_id", data.userId)
-      .in("role", COMPANY_ROLES as unknown as any);
-    await upsertOptionalStaffProfile(supabaseAdmin, {
+      .in("role", COMPANY_ROLES as unknown as any).is("store_id", null);
+    if (revoked.error) throw new Error("Staff access was not revoked. No account ban was attempted.");
+    const staffSaved = await upsertOptionalStaffProfile(supabaseAdmin, {
       user_id: data.userId,
       employment_status: "inactive",
     });
-    await supabaseAdmin.auth.admin
-      .updateUserById(data.userId, { ban_duration: "876000h" })
-      .catch(() => undefined);
+    const banned = await supabaseAdmin.auth.admin.updateUserById(data.userId, { ban_duration: "876000h" });
+    if (!staffSaved || banned.error) throw new Error("Platform roles were revoked, but the full deactivation could not be verified. Refresh staff access and review the account.");
 
     await audit(supabaseAdmin, context, identity, {
       action: "admin.staff.deactivate",
@@ -936,25 +991,24 @@ export const adminListMerchantBillingPayments = createServerFn({ method: "POST" 
     const from = (page - 1) * pageSize;
     const to = from + pageSize - 1;
 
-    let query = (supabaseAdmin.from as any)("merchant_billing_payments")
-      .select("*", { count: "exact" })
-      .order("occurred_at", { ascending: false })
-      .range(from, to);
-    if (data.status && data.status !== "all") query = query.eq("status", data.status);
-    if (data.environment && data.environment !== "all")
-      query = query.eq("environment", data.environment);
-    if (cleanText(data.search, 100)) {
-      const term = cleanText(data.search, 100).replace(/[%,()]/g, "");
-      query = query.or(
-        `stripe_invoice_id.ilike.%${term}%,stripe_customer_id.ilike.%${term}%,stripe_subscription_id.ilike.%${term}%`,
-      );
-    }
-
-    const [{ data: rows, count, error }, { data: summary }] = await Promise.all([
+    const filter = (query: any) => {
+      if (data.status && data.status !== "all") query = query.eq("status", data.status);
+      if (data.environment && data.environment !== "all") query = query.eq("environment", data.environment);
+      if (cleanText(data.search, 100)) {
+        const term = cleanText(data.search, 100).replace(/[%,()]/g, "");
+        query = query.or(
+          `stripe_invoice_id.ilike.%${term}%,stripe_customer_id.ilike.%${term}%,stripe_subscription_id.ilike.%${term}%`,
+        );
+      }
+      return query;
+    };
+    const query = filter((supabaseAdmin.from as any)("merchant_billing_payments")
+      .select("*", { count: "exact" })).order("occurred_at", { ascending: false }).range(from, to);
+    const [{ data: rows, count, error }, summaryResult] = await Promise.all([
       query,
-      (supabaseAdmin.from as any)("merchant_billing_payments").select(
-        "status,amount_paid_cents,currency,occurred_at",
-      ),
+      filter((supabaseAdmin.from as any)("merchant_billing_payments").select(
+        "status,amount_paid_cents,currency,environment", { count: "exact" },
+      )).limit(1000),
     ]);
     if (error) throw new Error(error.message);
 
@@ -969,7 +1023,8 @@ export const adminListMerchantBillingPayments = createServerFn({ method: "POST" 
         .in("id", storeIds);
       for (const store of stores ?? []) storeMap.set(store.id, store);
     }
-    const all = summary ?? [];
+    const all = summaryResult.data ?? [];
+    const summaryAvailable = !summaryResult.error && typeof summaryResult.count === "number" && summaryResult.count === all.length;
     const paid = all.filter((row: any) => ["paid", "succeeded"].includes(row.status));
     const failed = all.filter((row: any) =>
       ["failed", "uncollectible", "void"].includes(row.status),
@@ -979,15 +1034,16 @@ export const adminListMerchantBillingPayments = createServerFn({ method: "POST" 
       count: count ?? 0,
       page,
       pageSize,
-      summary: {
+      summary: summaryAvailable ? {
         total: all.length,
         paid: paid.length,
         failed: failed.length,
-        collected_cents: paid.reduce(
+        collected_cents: paid.filter((row: any) => row.environment === "live" && row.currency?.toLowerCase() === "usd").reduce(
           (sum: number, row: any) => sum + Number(row.amount_paid_cents ?? 0),
           0,
         ),
-      },
+      } : null,
+      summary_unavailable: !summaryAvailable,
     };
   });
 
@@ -1021,7 +1077,7 @@ export const adminListTrialConversions = createServerFn({ method: "POST" })
       rows,
       summary: {
         conversions: rows.length,
-        revenue_cents: rows.reduce(
+        revenue_cents: rows.filter((row: any) => row.environment === "live" && row.first_payment?.currency?.toLowerCase() === "usd").reduce(
           (sum: number, row: any) => sum + Number(row.amount_cents ?? 0),
           0,
         ),

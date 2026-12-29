@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
@@ -26,7 +27,8 @@ export const Route = createFileRoute("/_adminApp/admin/platform-health")({
 });
 
 function PlatformHealthPage() {
-  const { data: perms } = useAdminPermissions();
+  const permissionQuery = useAdminPermissions();
+  const perms = permissionQuery.data;
   const canView = perms?.hasAny(["diagnostics.view", "platform_settings.view"]) ?? false;
   const query = useQuery({
     queryKey: ["admin", "platform-health"],
@@ -35,7 +37,9 @@ function PlatformHealthPage() {
     refetchInterval: 60_000,
   });
 
-  if (perms && !canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
+  if (permissionQuery.isError) return <AdminQueryFailure label="Admin permissions" retry={permissionQuery.refetch} />;
+  if (!perms) return <p role="status" className="text-sm text-muted-foreground">Checking access…</p>;
+  if (!canView) return <p className="text-sm text-muted-foreground">Not authorized.</p>;
 
   const data = query.data;
   const services = data

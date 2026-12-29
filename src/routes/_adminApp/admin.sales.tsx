@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -27,9 +28,11 @@ export const Route = createFileRoute("/_adminApp/admin/sales")({
 });
 
 function money(cents: number, currency = "USD") {
-  return new Intl.NumberFormat("en-US", { style: "currency", currency }).format(
-    (Number(cents) || 0) / 100,
-  );
+  try {
+    const format = new Intl.NumberFormat("en-US", { style: "currency", currency: currency.toUpperCase() });
+    const minorDigits = format.resolvedOptions().maximumFractionDigits ?? 2;
+    return format.format(cents / 10 ** minorDigits);
+  } catch { return "Unavailable"; }
 }
 
 function MerchantSalesPage() {
@@ -44,6 +47,8 @@ function MerchantSalesPage() {
 
   const rows = query.data?.rows ?? [];
   const summary = query.data?.summary;
+
+  if (query.isError) return <AdminQueryFailure label="trial conversions" retry={query.refetch} />;
 
   return (
     <div className="space-y-6">
@@ -62,25 +67,25 @@ function MerchantSalesPage() {
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
         <Summary
-          label="First-time paid merchants"
-          value={summary?.conversions ?? 0}
+          label="Recorded conversions"
+          value={summary?.conversions ?? "—"}
           icon={Building2}
         />
         <Summary
-          label="First-payment revenue"
-          value={money(summary?.revenue_cents ?? 0)}
+          label="Live USD first payments"
+          value={summary ? money(summary.revenue_cents) : "—"}
           icon={DollarSign}
           tone="text-emerald-600"
         />
         <Summary
           label="Live conversions"
-          value={summary?.live ?? 0}
+          value={summary?.live ?? "—"}
           icon={TrendingUp}
           tone="text-emerald-600"
         />
         <Summary
           label="Sandbox conversions"
-          value={summary?.sandbox ?? 0}
+          value={summary?.sandbox ?? "—"}
           icon={CalendarCheck}
           tone="text-blue-600"
         />
@@ -90,8 +95,7 @@ function MerchantSalesPage() {
         <CardHeader>
           <CardTitle>Trial-to-paid conversion ledger</CardTitle>
           <CardDescription>
-            Each merchant appears once, using their earliest successful subscription invoice
-            recorded by SEZA.
+            Each merchant appears once per environment, using the first qualifying subscription invoice. Sandbox payments are not company revenue.
           </CardDescription>
           <div className="flex flex-wrap gap-2 pt-2">
             <div className="relative min-w-[220px] flex-1 max-w-sm">
@@ -141,7 +145,7 @@ function MerchantSalesPage() {
               </thead>
               <tbody>
                 {rows.map((row: any) => (
-                  <tr key={row.store_id} className="border-t hover:bg-muted/20">
+                  <tr key={`${row.store_id}:${row.environment}`} className="border-t hover:bg-muted/20">
                     <td className="p-3">
                       <Link
                         to="/admin/businesses/$storeId"

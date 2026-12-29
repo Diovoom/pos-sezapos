@@ -1,3 +1,4 @@
+import { AdminQueryFailure } from "@/components/admin/AdminQueryFailure";
 import { createFileRoute, Link } from "@tanstack/react-router";
 import { useQuery } from "@tanstack/react-query";
 import { useServerFn } from "@tanstack/react-start";
@@ -34,11 +35,12 @@ export const Route = createFileRoute("/_adminApp/admin/payments")({
   component: MerchantPaymentsPage,
 });
 
-function money(cents: number, currency = "usd") {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: String(currency || "usd").toUpperCase(),
-  }).format((Number(cents) || 0) / 100);
+function money(cents: number, currency = "USD") {
+  try {
+    const format = new Intl.NumberFormat("en-US", { style: "currency", currency: currency.toUpperCase() });
+    const minorDigits = format.resolvedOptions().maximumFractionDigits ?? 2;
+    return format.format(cents / 10 ** minorDigits);
+  } catch { return "Unavailable"; }
 }
 
 function MerchantPaymentsPage() {
@@ -58,6 +60,8 @@ function MerchantPaymentsPage() {
   const rows = query.data?.rows ?? [];
   const totalPages = Math.max(1, Math.ceil((query.data?.count ?? 0) / 25));
 
+  if (query.isError) return <AdminQueryFailure label="merchant payments" retry={query.refetch} />;
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -74,33 +78,33 @@ function MerchantPaymentsPage() {
       </div>
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <SummaryCard label="Billing events" value={summary?.total ?? 0} icon={CreditCard} />
+        <SummaryCard label="Billing events" value={summary?.total ?? "—"} icon={CreditCard} />
         <SummaryCard
           label="Successful payments"
-          value={summary?.paid ?? 0}
+          value={summary?.paid ?? "—"}
           icon={CircleCheck}
           tone="text-emerald-600"
         />
         <SummaryCard
           label="Failed payments"
-          value={summary?.failed ?? 0}
+          value={summary?.failed ?? "—"}
           icon={CircleX}
           tone="text-red-600"
         />
         <SummaryCard
-          label="Collected by SEZA"
-          value={money(summary?.collected_cents ?? 0)}
+          label="Live USD collected"
+          value={summary ? money(summary.collected_cents) : "—"}
           icon={DollarSign}
           tone="text-emerald-600"
         />
       </div>
 
+      {query.data?.summary_unavailable && <AdminQueryFailure label="complete payment totals for these filters" retry={query.refetch} />}
       <Card>
         <CardHeader>
           <CardTitle>Stripe subscription payment ledger</CardTitle>
           <CardDescription>
-            New invoice.payment_succeeded and invoice.payment_failed webhooks are stored here
-            permanently.
+            Recorded Stripe subscription invoice events. Summary follows the filters; live USD collected excludes sandbox and other currencies.
           </CardDescription>
           <div className="flex flex-wrap gap-2 pt-2">
             <div className="relative min-w-[220px] flex-1 max-w-sm">
