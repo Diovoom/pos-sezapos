@@ -126,11 +126,10 @@ function MorphingBrand({ progress }: { progress: number }) {
       href={marketingUrl("/")}
       aria-label="SEZA POS home"
       className="marketing-brand group relative block h-12 w-[156px] shrink-0 self-center overflow-hidden rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/40"
+      data-brand-expanded={motion.wordmarkVisible}
       style={
         {
           "--brand-mark-x": `${motion.markX}px`,
-          "--brand-wordmark-x": `${motion.wordmarkX}px`,
-          "--brand-wordmark-opacity": motion.wordmarkOpacity,
         } as CSSProperties
       }
     >
@@ -138,10 +137,9 @@ function MorphingBrand({ progress }: { progress: number }) {
         className="marketing-brand-mark absolute top-0 grid size-12 place-items-center"
         aria-hidden="true"
       >
-        {/* Rotate only the logo's vector outline inside a stationary, transparent
-            SVG. A rotated raster image can expose white compositing edges on iOS. */}
+        {/* Keep the mark upright; only its horizontal position changes. */}
         <svg viewBox="0 0 512 512" className="size-9" aria-hidden="true" focusable="false">
-          <g className="marketing-brand-icon" transform={`rotate(${motion.rotation} 256 256)`}>
+          <g className="marketing-brand-icon">
             <path
               fill="#0254e4"
               d="M234 37 L276 37 L313 44 L353 60 L384 81 L216 82 L175 94 L134 122 L114 147 L100 176 L94 199 L93 232 L97 255 L106 278 L135 314 L162 330 L189 337 L313 337 L327 330 L336 317 L336 295 L320 279 L205 277 L185 270 L163 250 L152 220 L153 199 L158 184 L180 155 L215 138 L375 136 L394 128 L411 105 L436 138 L451 167 L464 209 L468 237 L467 283 L458 326 L441 366 L419 399 L391 428 L358 451 L319 468 L280 476 L248 477 L202 469 L159 451 L135 434 L320 433 L355 423 L388 402 L418 366 L432 333 L437 308 L437 278 L429 245 L416 221 L399 202 L370 184 L339 177 L222 177 L206 183 L196 197 L196 217 L201 226 L212 234 L328 236 L347 243 L366 260 L376 280 L378 292 L373 328 L363 346 L349 361 L320 376 L145 378 L122 387 L106 410 L86 387 L63 348 L50 312 L44 279 L43 240 L50 196 L65 156 L89 118 L114 91 L151 64 L192 46 Z"
@@ -150,7 +148,7 @@ function MorphingBrand({ progress }: { progress: number }) {
         </svg>
       </span>
       <span
-        className="marketing-brand-wordmark absolute top-1/2 whitespace-nowrap text-[16px] font-black tracking-[-0.035em] text-foreground"
+        className="marketing-brand-wordmark absolute inset-y-0 items-center whitespace-nowrap text-[16px] font-black tracking-[-0.035em] text-foreground"
         aria-hidden="true"
       >
         SEZA POS
