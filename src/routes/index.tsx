@@ -292,13 +292,11 @@ function LandingPage() {
           <div className="mx-auto max-w-4xl text-center">
             <Reveal>
               <h1 className="text-balance text-[2.625rem] leading-[1.04] font-black tracking-[-0.045em] text-slate-950 sm:text-6xl lg:text-[5.25rem] lg:leading-[0.98] dark:text-white">
-                <span className="block">Everything your store needs</span>
-                <span className="block">Working as one.</span>
+                <span className="block">From checkout</span>
+                <span className="block">to closing time.</span>
               </h1>
-              <p className="mx-auto mt-5 max-w-3xl text-pretty text-base leading-7 text-slate-600 sm:mt-7 sm:text-xl sm:leading-8 dark:text-slate-300">
-                SEZA brings the register hardware and software together so you can ring up sales,
-                manage inventory, control cash, run employee shifts, send receipts and understand
-                the day from one complete POS system.
+              <p className="mx-auto mt-5 max-w-lg text-pretty text-base leading-7 text-slate-600 sm:mt-7 sm:text-xl sm:leading-8 dark:text-slate-300">
+                Ring up sales, track stock, and close each shift with SEZA POS.
               </p>
               <div className="mt-7 flex flex-col items-center justify-center gap-3 sm:mt-9 sm:flex-row">
                 <Button
@@ -316,30 +314,17 @@ function LandingPage() {
                   variant="outline"
                   className="h-13 w-full rounded-lg border-slate-300 bg-white px-7 text-base sm:w-auto dark:border-white/15 dark:bg-slate-950"
                 >
-                  <a href="#inside-seza">See what is inside</a>
+                  <a href="#inside-seza">Explore features</a>
                 </Button>
               </div>
-              <div className="mt-5 flex flex-wrap items-center justify-center gap-x-6 gap-y-2 text-xs font-medium text-slate-500 dark:text-slate-400">
-                <span>14-day free trial</span>
-                <span>No credit card required</span>
-                <span>Cancel anytime</span>
-              </div>
+              <p className="mt-4 text-sm text-slate-600 dark:text-slate-300">
+                14 days free · No credit card required
+              </p>
             </Reveal>
           </div>
 
-          <Reveal className="relative mx-auto mt-14 max-w-6xl lg:mt-18" delay={120}>
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-950 p-2 sm:p-3">
-              <div className="flex items-center justify-between rounded-t-[22px] bg-slate-900 px-4 py-3 text-xs text-slate-400">
-                <div className="flex items-center gap-2">
-                  <span className="size-2.5 rounded-full bg-rose-400/80" />
-                  <span className="size-2.5 rounded-full bg-amber-300/80" />
-                  <span className="size-2.5 rounded-full bg-emerald-400/80" />
-                </div>
-                <div className="text-xs font-semibold tracking-wide text-slate-300">
-                  SEZA Register
-                </div>
-                <div className="w-14" />
-              </div>
+          <Reveal className="relative mx-auto mt-8 max-w-6xl lg:mt-12" delay={120}>
+            <div className="overflow-hidden rounded-2xl border border-slate-200 bg-slate-950 p-1.5 sm:p-2 dark:border-white/15">
               <img
                 src={HOME_SELL_SRC}
                 srcSet={HOME_SELL_SRCSET}
@@ -350,7 +335,7 @@ function LandingPage() {
                 loading="eager"
                 fetchPriority="high"
                 decoding="async"
-                className="block aspect-[3/2] w-full rounded-b-[22px] bg-white object-cover"
+                className="block aspect-[3/2] w-full rounded-[9px] sm:rounded-[7px] bg-white object-cover"
               />
             </div>
           </Reveal>
